@@ -508,12 +508,18 @@ test('edited or deleted tests retain their task-start assertions as review evide
   await project(root);
   const testPath = path.join(root, 'test/settings.test.mjs');
   const assertion = 'assert.equal(vm.minLengthIndex, DEFAULT_INDEX);';
-  await fs.writeFile(testPath, TESTS.replace(assertion, 'assert.equal(vm.minLengthIndex, -1);'));
+  const replacement = 'assert.equal(vm.minLengthIndex, -1);';
+  await fs.writeFile(testPath, TESTS.replace(assertion, replacement));
   const evidence = await collectRegressionEvidence({ projectRoot: root });
   const excerpt = evidence.originalTests.find(item => item.title.includes('default'));
   assert(excerpt.body.includes(assertion));
   assert(!excerpt.body.includes('minLengthIndex, -1'));
-  assert.match(renderRegressionEvidence(evidence), /Task-start public test excerpts/u);
+  assert.deepEqual(regressionNavigation({ evidence }).replacedTestExpectations, [
+    { path: 'test/settings.test.mjs', before: assertion, after: replacement },
+  ]);
+  const report = renderRegressionEvidence(evidence);
+  assert.match(report, /Task-start public test excerpts/u);
+  assert(report.includes(`- ${assertion}\n+ ${replacement}`));
   await fs.unlink(testPath);
   assert((await collectRegressionEvidence({ projectRoot: root })).originalTests.some(item => item.body.includes(assertion)));
 });
