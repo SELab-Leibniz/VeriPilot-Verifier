@@ -901,6 +901,35 @@ test('missing execution records remain visible for a reviewer to record unresolv
   assert.equal(handle.result.metricObjectJudgements[0].judgement, 'UNVERIFIED'); assert.deepEqual(handle.result.findings, []);
 });
 
+test('source-bound implementation PASS stays pending until the reviewer checks its original condition', async t => {
+  const f = await fixture(t);
+  const text = 'A failed service operation can return an error or throw.\nRead the authoritative state after either outcome.\n';
+  const original = { ref: 'transcript:U1', text, sha256: sha256(text) };
+  f.input.evidence.originalRequirements = { userMessages: [original], projectFiles: [], materials: [], referencedFiles: [], digest: sha256([original.sha256]) };
+  f.input.request.population = { metrics: {} };
+  const handle = await f.run(async ({ brief, readAll, submit }) => {
+    await readAll();
+    const source = brief.task.basisFiles.find(file => path.basename(file).startsWith('user-original-'));
+    await submit('set_original_checklist', { items: [{ path: source, lineStart: 2, lineEnd: 2,
+      metricId: 'M16', verificationTarget: 'IMPLEMENTATION', text: 'Read the authoritative state after either outcome.' }] });
+    const checklist = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE', completionClaim: true });
+    const object = checklist.items.find(item => item.metricId === 'M16');
+    const pass = { taskId: object.taskId, verdict: 'PASS', reason: 'The state is read after the operation returns.' };
+    const check = await submit('submit_review', pass);
+    assert.equal(check.saved, false);
+    assert.match(check.originalContext, /return an error or throw/u);
+    assert.match(check.instruction, /separate outcome/u);
+    const pending = await submit('review_checklist', {});
+    assert.equal(pending.items.find(item => item.taskId === object.taskId).savedResult, null);
+    const receipt = await submit('submit_review', { ...pass, verdict: 'UNVERIFIED',
+      reason: 'The state reload on a thrown exception could not be verified.' });
+    assert.equal(receipt.saved, true);
+    await submit('finish_stop_review', { summary: 'The exception path remains open.' });
+  });
+  assert.equal(handle.result.metricObjectJudgements[0].judgement, 'UNVERIFIED');
+  await handle.close();
+});
+
 test('a mixed checklist keeps direct late invocation/result navigation without granting proof from the guide', async t => {
   const f = await fixture(t), original = f.input.request.population.metrics.M01[0];
   f.input.request.population.metrics = { M12: [{ ...original, objectId: 'M12:R1', metricId: 'M12', verificationTarget: 'PROCESS' }] };
