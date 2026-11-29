@@ -72,3 +72,20 @@ node scripts/validate-large-context.mjs --host-root 'C:/Users/user/workspace/pro
 - OpenClaw `dist/attempt.tool-run-context-CuQsIXnb.js` 执行分角色预检。普通文本约按 4 个 ASCII 字符或 1 个汉字估 1 token，工具结果每 2 个字符至少估 1 token，外加安全余量。`dist/tool-result-truncation-rzMcqvvu.js` 决定单条、合计裁剪及恢复。`dist/proxy-BzhBz8iM.js` 在摘要序列化时另行缩短单条工具结果。
 - [DeepSeek-V4-Flash 模板与 tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/tree/60d8d70770c6776ff598c94bb586a859a38244f1)
 - [DeepSeek-V4.1-Flash 模板与 tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6)
+
+## 2026-11-29 真实模型实测
+
+使用 RC `1.11.101`（`91b8878`）、MA 随附的 OpenClaw `2026.7.1-2` 和 `custom/deepseek-v4.1-flash`。三例均从干净基线启动，网关在首条模型请求前确认 `effectiveEnabled=true`。安装包 SHA-256 为 `502d4f1d2bc0257c6cff22f413d9605d2e9c50d275333099eddd7cff2d746b8d`。
+
+本轮稳定性验收按是否发生 RC 崩溃计分，宿主和实验启动器造成的中断单独记录。**RC 稳定性 3/3 通过，观察到的 RC 崩溃数为 0。** 实际产出终审判定的样例为 1/3。
+
+- **发布 SDD** 包含 1,573 个跟踪文件，需求原文为 231,585 字节。宿主正常结束，RC 终审为 `NO_DEVIATION_FOUND` 并回到 `IDLE`。终审覆盖中 6 项无偏差、2 项 `UNVERIFIED`，公开测试 1/1 通过。
+- **IPython 会话录制回放**（473 个跟踪文件，原文 3,689 字节）和 **Narwhals 滚动窗口**（616 个跟踪文件，原文 2,240 字节）的业务回合均触及宿主 10 分钟时限。恢复窗口结束时，两例的 RC 均停在 `FINALIZING`，宿主终态确认仍为 `UNKNOWN`，没有终审判定。
+
+本轮的超长原文样例为发布 SDD。IPython 和 Narwhals 是现有跨模块任务，两例首轮因实验启动器将业务时限误设为 3 分钟而中断。首轮证据已归档，两例的结果取自恢复既定 10 分钟预算后的干净基线补跑。
+
+归档目录为 `Experiments/rc-live-large-gated-91b8878-20261129`。每例的 `model-run/activation-gate.json` 记录启用预检。以下路径相对于归档目录。
+
+- 发布 SDD 的结果在 `r-live/model-run/result.json`。
+- IPython 的超时和 RC 状态在 `ipython-timing-retry/model-run/host-timeout-observation.json`。
+- Narwhals 的超时和 RC 状态在 `narwhals-timing-retry/model-run/host-timeout-observation.json`。
