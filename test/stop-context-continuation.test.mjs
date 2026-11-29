@@ -92,7 +92,9 @@ test('one-shot per-item review keeps its verdict across overflow and rejects an 
         reason: 'The quantity check accepts zero.', citations: [{ path: file, start: 1, end: 1 }] });
       return;
     }
-    const first = await submit('review_checklist', { limit: 1, includeNavigation: false });
+    const first = await submit('review_checklist', { limit: 20 });
+    assert.equal(first.items.length, 1);
+    assert.equal(first.artifactCandidates, undefined);
     assert.equal(first.items[0].taskId, firstId);
     assert.equal(first.items[0].savedResult.judgement, 'DEVIATION');
     const next = await submit('review_checklist', { offset: first.nextOffset, limit: 1, includeNavigation: false });
