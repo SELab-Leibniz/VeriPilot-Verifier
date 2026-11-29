@@ -191,3 +191,19 @@ test('a baseline modified by an isolated run invalidates the entire regression r
     population: { metrics: { M16: [{ programStanding: STANDING_REGRESSION }] } }, deadlineAt: Date.now() + 30000 }),
   { code: 'BASELINE_INPUT_CHANGED' });
 });
+test('structured inventory retains uniquely attributable public assertions', () => {
+  const failures = [
+    { id: 'map::retain', title: 'retains old value' },
+    { id: 'A::same', title: 'shared case' },
+    { id: 'B::same', title: 'shared case' },
+  ];
+  const outputTail = [
+    'RC_REGRESSION_INVENTORY ' + JSON.stringify({ complete: true, failures }),
+    '  public assertion: Error in retains old value, expected 12 but received 0',
+    '  public assertion: Error in shared case, ambiguous result',
+  ].join('\r\n');
+  const inventory = regressionFailureInventory({ status: 'FAILED', outputTail });
+  assert.deepEqual(inventory.failures, [
+    { ...failures[0], observedDiagnostics: ['expected 12 but received 0'] }, failures[1], failures[2],
+  ]);
+});

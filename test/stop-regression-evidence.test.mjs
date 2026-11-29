@@ -36,6 +36,21 @@ test('regression navigation distinguishes restored tests without authorizing the
 
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'user.name=rc-test', '-c', 'user.email=rc-test@example.invalid',
   '-c', 'commit.gpgsign=false', ...args], { cwd, windowsHide: true, stdio: 'pipe' }).toString();
+test('large inventories keep every case and its source without repeating full setup', () => {
+  const context = 'original fixture details\n'.repeat(190);
+  const first = { id: 'first', observedDiagnostics: ['one'], originalTest: { files: ['first.txt'], context, sha256: 'first' } };
+  const second = { id: 'second', observedDiagnostics: ['two'], originalTest: { files: ['second.txt'], context, sha256: 'second' } };
+  const unpaged = { id: 'unpaged', originalTest: { files: [], context } };
+  const failureInventory = { complete: true, failures: [first, second, unpaged] };
+  const view = regressionNavigation({ evidence: { changes: [], testPointers: [] }, run: { status: 'FAILED' }, failureInventory });
+  assert.deepEqual(view.programRun.failureInventory.failures, [
+    { ...first, originalTest: { files: ['first.txt'], sha256: 'first', contextInFiles: true } },
+    { ...second, originalTest: { files: ['second.txt'], sha256: 'second', contextInFiles: true } },
+    unpaged,
+  ]);
+  assert(failureInventory.failures.every(failure => failure.originalTest.context === context));
+});
+
 const SOURCE = `export const OPTIONS = [8, 12, 16, 20];
 export const DEFAULT_INDEX = 1;
 
