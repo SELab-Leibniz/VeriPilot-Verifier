@@ -1,0 +1,79 @@
+# MatrixAssistant workflow/v1.1
+# 接入：在新会话选择此工作流，然后提交需求。MA 自动驾驶授权由客户端管理。
+# 依赖：工作区根目录可写，Agent 能运行 OpenSpec CLI 和项目验证命令。
+# outputs 是 MA 的进度信号。下一阶段还会复核成功记录和实际前置条件。
+schema: workflow/v1.1
+type: workflow
+id: ma-openspec-sdd-auto
+displayName: "OpenSpec · 无人值守"
+description: "从一条需求自动完成 OpenSpec 规划、实现、验证和归档。"
+author: user
+platform: "linux,windows"
+identityKey: changeName
+unattended: true
+placeholder: "输入这次要实现的需求和期望结果。"
+
+stages:
+  - id: plan
+    name: "规划"
+    description: "生成可实施、可验证的 OpenSpec 变更"
+    prompt: |-
+      变更名由 MA 分配，为 {changeName}。以用户的原始需求和工作区规则为依据，阅读代码、现行规格和相关测试。
+      对可逆、低风险的细节沿用项目惯例并记录假设。若关键需求相互冲突或环境条件不足，报告具体阻塞。
+      使用当前工作区的 OpenSpec 配置。首次使用且根目录没有 openspec/ 时，在工作区根目录运行 openspec init --tools none .。
+      对新变更运行 openspec new change "{changeName}"。若该变更已存在，核对其属于本次需求后从当前进度恢复。
+      运行 openspec status --change "{changeName}" --json，按 schema 依赖逐个生成产物。每个就绪产物通过 openspec instructions <artifact-id> --change "{changeName}" --json 获取路径和要求。
+      把需求映射到可验证的任务和验收场景，列出项目实际可运行的验证命令。完成 applyRequires 所需产物后运行 openspec validate "{changeName}" --type change --strict。
+      校验成功后，最后写 .sdd/{changeName}/auto-plan.md。记录变更名、需求范围、产物路径、假设、验收场景与验证命令，然后结束本阶段。
+      若本阶段无法完成，汇报阻塞，成功记录只在满足上述条件时生成。
+    nextSteps:
+      - name: "实现"
+        stepId: implement
+    outputs:
+      - name: "规划完成记录"
+        path: "./.sdd/{changeName}/auto-plan.md"
+
+  - id: implement
+    name: "实现"
+    description: "按规范和验收场景完成任务"
+    prompt: |-
+      本次变更是 {changeName}。读取 .sdd/{changeName}/auto-plan.md，核对其中的变更名和规划文件。重新检查 OpenSpec 状态和严格校验结果，前置条件满足后才开始实现。
+      执行 openspec instructions apply --change "{changeName}" --json，读取返回的上下文文件和任务。
+      遵循项目规则逐项实现，保护已有工作区修改。各项任务达到验收条件并有实际证据后才勾选，恢复执行时复核已有进度。
+      全部任务完成后，最后写 .sdd/{changeName}/auto-implementation.md，记录变更名、改动、已完成任务和验证证据，然后结束本阶段。
+      若无法完成，保留可续跑进度并汇报剩余任务与原因。成功记录只在任务全部完成时生成。
+    nextSteps:
+      - name: "验证"
+        stepId: verify
+    outputs:
+      - name: "实现完成记录"
+        path: "./.sdd/{changeName}/auto-implementation.md"
+
+  - id: verify
+    name: "验证"
+    description: "逐项核对规格并运行项目验证"
+    prompt: |-
+      本次变更是 {changeName}。读取 .sdd/{changeName}/auto-plan.md、.sdd/{changeName}/auto-implementation.md、规格增量和任务清单。先核对全部记录对应同一变更且任务已完成。
+      对照项目里的实际改动验证每个验收场景。运行 openspec validate "{changeName}" --type change --strict，以及规划与项目规则规定的验证命令。
+      遇到可定位且在原需求范围内的问题，最多进行两轮修复和复验。修复后重新核对受影响的场景，并运行整组验证命令。
+      全部必需检查通过后，最后写 .sdd/{changeName}/auto-verification.md。记录变更名、PASS 结论、逐项验收证据、实际命令及退出码，然后结束本阶段。
+      任何必需检查失败或缺失时，报告失败项、命令和原因。成功记录只在全部通过时生成。
+    nextSteps:
+      - name: "归档"
+        stepId: archive
+    outputs:
+      - name: "验证通过记录"
+        path: "./.sdd/{changeName}/auto-verification.md"
+
+  - id: archive
+    name: "归档"
+    description: "复核实际状态、同步规格并归档变更"
+    prompt: |-
+      本次变更是 {changeName}。先读取 .sdd/{changeName}/auto-plan.md 和 .sdd/{changeName}/auto-verification.md，确认两份记录对应当前变更，验证记录明确为 PASS，且所有任务已完成。
+      紧接归档前，从当前工作区重新执行 openspec validate "{changeName}" --type change --strict 和验证记录中的全部必需项目检查。记录缺失、不一致、检查失败或无法执行时，报告具体原因并结束本阶段。
+      只有上述检查全部成功后，才运行 openspec archive "{changeName}" --yes。确认退出码为 0，找到对应归档目录，并确认原活动变更目录已移出。
+      最后在 .sdd/{changeName}/auto-archive.md 记录变更名、归档路径、同步的规格及复验结果，并向用户给出交付摘要。
+    nextSteps: []
+    outputs:
+      - name: "归档回执"
+        path: "./.sdd/{changeName}/auto-archive.md"
