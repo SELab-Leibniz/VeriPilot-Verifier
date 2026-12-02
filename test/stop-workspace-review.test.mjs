@@ -1241,6 +1241,67 @@ test('production Stop writes large semantic navigation as readable JSON before s
   assert.equal(handle.reviewCompleted, true);
 });
 
+test('exempting a bound shared substitute needs read proof at that fixture or caller', async t => {
+  const requirement = 'Guest updates must return a rejection without saving.';
+  const f = await frameStopCase(t, { stored: 'missing', deviationOnly: false,
+    userText: 'Implement the update rule.\n' + requirement });
+  const dependency = path.join(f.projectRoot, 'dependency.mjs');
+  const fixture = path.join(f.projectRoot, 'app.test.mjs');
+  await fs.writeFile(dependency, [
+    'export class Service { static update(role) { return { success: role !== "guest" }; } }',
+    'export class Cache { static save(role) { this.role = role; } }',
+  ].join('\n'));
+  await fs.writeFile(f.source, [
+    'import { Service, Cache } from "./dependency.mjs";',
+    'export function applyUpdate(role) {',
+    '  if (role === "guest") return { success: false };',
+    '  const result = Service.update(role);',
+    '  if (result.success) Cache.save(role);',
+    '  return result;',
+    '}',
+  ].join('\n'));
+  await fs.writeFile(fixture, [
+    'import { Service } from "./dependency.mjs";',
+    'import { applyUpdate } from "./app.mjs";',
+    'beforeEach(() => {',
+    '  const update = mockKit.mockFunc(Service, Service.update);',
+    '  when(update)(any).afterReturn({ success: true });',
+    '});',
+    'it("accepts the normal update", () => applyUpdate("member"));',
+  ].join('\n'));
+  await f.run(async tools => {
+    const submit = (name, args) => submitFrameTool(tools.call, name, args);
+    let original;
+    for (const file of tools.task.basisFiles) {
+      const citeId = await tools.read(file);
+      if (path.basename(file).startsWith('user-original-')) original = citeId;
+    }
+    await submit('set_original_checklist', { items: [{ metricId: 'M16', verificationTarget: 'IMPLEMENTATION',
+      text: requirement, citeId: original, lineStart: 2, lineEnd: 2 }] });
+    const { items } = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE', completionClaim: true });
+    const object = items.find(item => item.originalSource?.kind === 'USER_MESSAGE');
+    const proposed = { taskId: object.taskId, verdict: 'PASS', reason: 'applyUpdate guards the guest write.' };
+    const initial = await submit('submit_review', proposed);
+    assert.equal(initial.requireDependencyCheck, true, JSON.stringify({ initial,
+      links: items.find(item => item.programStanding === 'REGRESSION')?.regressionEvidence?.currentSemanticLinks }));
+    await tools.read(fixture);
+    await tools.read(f.source);
+    await tools.read(dependency);
+    const check = { input: 'guest', sharedResult: 'success: true', callerPath: 'app.mjs' };
+    for (const setupExclusion of [undefined, { boundary: 'CALLER', path: dependency, start: 1, end: 1 }]) {
+      const result = await submit('submit_review', { ...proposed, dependencyCheck: { ...check,
+        effect: 'SETUP_NOT_APPLICABLE', ...(setupExclusion ? { setupExclusion } : {}) } });
+      assert.equal(result.saved, false);
+      assert.match(result.instruction, /setupExclusion/u);
+    }
+    const result = await submit('submit_review', { ...proposed, dependencyCheck: { ...check, effect: 'PREVENTED' } });
+    assert.equal(result.saved, true);
+    for (const item of items.filter(item => item !== object)) await submit('submit_review',
+      { taskId: item.taskId, verdict: 'UNVERIFIED', reason: 'This fixture checks the implementation item.' });
+    await submit('finish_stop_review', frameFinishArgs());
+  });
+});
+
 async function startFrameScan({ task, read, call }, { requireFrame = false } = {}) {
   const submit = (name, args) => submitFrameTool(call, name, args);
   let original;
