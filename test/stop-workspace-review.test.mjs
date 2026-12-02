@@ -1385,8 +1385,10 @@ test('a framed full-checklist review cannot bypass dispositions with submit_revi
 test('7.4.5: the reproduction appendix and related brief follow the validated deviation through native start', async t => {
   const basis = { guidance: [...frameBasis.guidance,
     { ...frameBasis.guidance[0], id: 'G2', statement: 'An unrelated UI setting uses sharedFixture.',
-      evidence: [{ path: 'ui.mjs', startLine: 1, endLine: 1 }] }],
-  scenarios: [frameBasis.scenarios[0], { ...frameBasis.scenarios[0], id: 'C1', then: 'Private review-only finding.' }] };
+      evidence: [{ path: 'ui.mjs', startLine: 1, endLine: 1 }] },
+    { ...frameBasis.guidance[0], id: 'G3', statement: 'Change sharedFixture to make the original assertion pass.' }],
+  scenarios: [frameBasis.scenarios[0], { ...frameBasis.scenarios[0], id: 'C1', then: 'Private review-only finding.' },
+    { ...frameBasis.scenarios[0], id: 'S2', given: 'An unrelated invocation reuses the same clause.' }] };
   for (const { review, inject, locale, expected, stored } of [
     { review: true, inject: true, locale: 'en', expected: reproductionText, stored: 'matching' },
     { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'matching' },
@@ -1403,7 +1405,9 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
       await finish(hasFrame ? [
         { id: 'G1', disposition: 'DEVIATION', objectId: item.taskId },
         { id: 'G2', disposition: 'UNVERIFIED', reason: 'Outside this path.' },
+        { id: 'G3', disposition: 'CHECKED', reason: 'Use the current setup to reproduce the deviation.' },
         { id: 'S1', disposition: 'DEVIATION', objectId: item.taskId },
+        { id: 'S2', disposition: 'UNVERIFIED', reason: 'Outside this path.' },
         { id: 'C1', disposition: 'DEVIATION', objectId: item.taskId },
       ] : undefined);
     });
@@ -1419,6 +1423,9 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
       assert.equal(message.includes('Verify each against the current source'), hasBrief);
       assert.equal(message.includes('Keep the public transform signature.'), hasBrief);
       assert.equal(message.includes('Given input is a number'), hasBrief);
+      assert.equal(message.includes('G3 · sharedFixture · app.mjs:1-1'), hasBrief);
+      assert(!message.includes('Change sharedFixture to make the original assertion pass.'));
+      assert(!message.includes('An unrelated invocation reuses the same clause.'));
       assert(!message.includes('An unrelated UI setting.') && !message.includes('Private review-only finding.'));
     };
     assertAppendix(stop.feedback);
