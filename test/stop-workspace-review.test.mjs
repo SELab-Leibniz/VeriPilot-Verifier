@@ -1144,7 +1144,7 @@ const chineseReproduction = `处理上面每个偏差时：
 2. 修改后再运行同一个检查，确认通过；再运行一个相邻的已有行为检查，确认原有行为没有被破坏。
 3. 如果无法复现，说明原因，不要为了通过评审而改动无关代码。`;
 
-async function frameStopCase(t, { enabled = true, review = true, stored = 'matching', deviation = false, locale = 'en', openClaw = true,
+async function frameStopCase(t, { enabled = true, inject = false, review = true, stored = 'matching', deviation = false, locale = 'en', openClaw = true,
   basis = frameBasis, checks = null, checkSources = {}, metricIds = ['M16'], deviationOnly = true,
   userText = 'Implement transform.\nReturn the input plus one.', processEntries = [], effectiveToolPolicy } = {}) {
   const f = await stopProtocolFixture(t, 'findings');
@@ -1173,7 +1173,7 @@ async function frameStopCase(t, { enabled = true, review = true, stored = 'match
     }
   }
   const runtimeV2 = compileRuntimeV2Config({ version: 2, locale, dynamicGroundTruth: { enabled: false },
-    requirementFrame: { enabled, inject: false, review },
+    requirementFrame: { enabled, inject, review },
     stopCorrection: { enabled: true, originalRequirementsBasis: true, deviationOnly, waitMode: 'until_pass',
       metrics: Object.fromEntries(Array.from({ length: 16 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`).map(id => [id, metricIds.includes(id)])) } });
   return { projectRoot, sessionId, directory, source, runtimeV2, startHead,
@@ -1387,18 +1387,20 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
     { ...frameBasis.guidance[0], id: 'G2', statement: 'An unrelated UI setting uses sharedFixture.',
       evidence: [{ path: 'ui.mjs', startLine: 1, endLine: 1 }] }],
   scenarios: [frameBasis.scenarios[0], { ...frameBasis.scenarios[0], id: 'C1', then: 'Private review-only finding.' }] };
-  for (const { review, locale, expected, stored } of [
-    { review: true, locale: 'en', expected: reproductionText, stored: 'matching' },
-    { review: true, locale: 'zh', expected: chineseReproduction, stored: 'missing' },
-    { review: false, locale: 'en', expected: '', stored: 'matching' },
-  ]) await t.test(`${review}/${locale}`, async sub => {
-    const f = await frameStopCase(sub, { review, stored, basis, deviation: true, locale });
-    const hasBrief = review && stored === 'matching';
+  for (const { review, inject, locale, expected, stored } of [
+    { review: true, inject: true, locale: 'en', expected: reproductionText, stored: 'matching' },
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'matching' },
+    { review: true, inject: true, locale: 'zh', expected: chineseReproduction, stored: 'missing' },
+    { review: false, inject: true, locale: 'en', expected: '', stored: 'matching' },
+  ]) await t.test(`${review}/${locale}/inject=${inject}`, async sub => {
+    const f = await frameStopCase(sub, { review, inject, stored, basis, deviation: true, locale });
+    const hasFrame = review && stored === 'matching';
+    const hasBrief = hasFrame && inject;
     const { stop } = await f.run(async tools => {
       const { item, submit, finish } = await startFrameScan(tools);
       await saveFrameTestDeviation(submit, item, await tools.read(f.source),
         'The return expression is the unchanged input. The sharedFixture exposes it.');
-      await finish(hasBrief ? [
+      await finish(hasFrame ? [
         { id: 'G1', disposition: 'DEVIATION', objectId: item.taskId },
         { id: 'G2', disposition: 'UNVERIFIED', reason: 'Outside this path.' },
         { id: 'S1', disposition: 'DEVIATION', objectId: item.taskId },
