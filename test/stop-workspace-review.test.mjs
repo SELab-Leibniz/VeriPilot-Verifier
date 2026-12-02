@@ -1382,27 +1382,41 @@ test('a framed full-checklist review cannot bypass dispositions with submit_revi
   assert.equal(handle.result.frameCoverage.unverified, 4);
 });
 
-test('7.4.5: the reproduction appendix follows existing deviation feedback and native start keeps its validation', async t => {
-  for (const { review, locale, expected } of [
-    { review: true, locale: 'en', expected: reproductionText },
-    { review: true, locale: 'zh', expected: chineseReproduction },
-    { review: false, locale: 'en', expected: '' },
+test('7.4.5: the reproduction appendix and related brief follow the validated deviation through native start', async t => {
+  const basis = { guidance: [...frameBasis.guidance,
+    { ...frameBasis.guidance[0], id: 'G2', statement: 'An unrelated UI setting.',
+      evidence: [{ path: 'ui.mjs', startLine: 1, endLine: 1 }] }],
+  scenarios: [frameBasis.scenarios[0], { ...frameBasis.scenarios[0], id: 'C1', then: 'Private review-only finding.' }] };
+  for (const { review, locale, expected, stored } of [
+    { review: true, locale: 'en', expected: reproductionText, stored: 'matching' },
+    { review: true, locale: 'zh', expected: chineseReproduction, stored: 'missing' },
+    { review: false, locale: 'en', expected: '', stored: 'matching' },
   ]) await t.test(`${review}/${locale}`, async sub => {
-    // The appendix is controlled by review even when no frame was ready.
-    const f = await frameStopCase(sub, { review, stored: 'missing', deviation: true, locale });
+    const f = await frameStopCase(sub, { review, stored, basis, deviation: true, locale });
+    const hasBrief = review && stored === 'matching';
     const { stop } = await f.run(async tools => {
       const { item, submit, finish } = await startFrameScan(tools);
       await saveFrameTestDeviation(submit, item, await tools.read(f.source));
-      await finish();
+      await finish(hasBrief ? [
+        { id: 'G1', disposition: 'DEVIATION', objectId: item.taskId },
+        { id: 'G2', disposition: 'UNVERIFIED', reason: 'Outside this path.' },
+        { id: 'S1', disposition: 'DEVIATION', objectId: item.taskId },
+        { id: 'C1', disposition: 'DEVIATION', objectId: item.taskId },
+      ] : undefined);
     });
     assert.equal(stop.status, 'DEVIATION', JSON.stringify(stop));
     assert.equal(stop.decision, 'block');
     assert.match(stop.feedback, /\[runtime-corrector:stop-feedback\]/u);
     const assertAppendix = message => {
       if (expected) {
-        assert(message.endsWith(`\n\n${expected}`));
+        const reread = locale === 'zh' ? '修复前，请先回读' : 'Before making changes, reread the original user requirements';
+        assert(message.includes(`\n\n${expected}\n\n${reread}`));
         assert.equal(message.split(expected).length - 1, 1);
-      } else assert(!message.includes(reproductionText) && !message.includes(chineseReproduction));
+      } else assert(!message.includes(reproductionText) && !message.includes(chineseReproduction) && !message.includes('reread'));
+      assert.equal(message.includes('Verify each against the current source'), hasBrief);
+      assert.equal(message.includes('Keep the public transform signature.'), hasBrief);
+      assert.equal(message.includes('Given input is a number'), hasBrief);
+      assert(!message.includes('An unrelated UI setting.') && !message.includes('Private review-only finding.'));
     };
     assertAppendix(stop.feedback);
     const api = { config: {}, logger: { warn() {} }, runtime: { gateway: { request: async () => ({}) },
@@ -1410,9 +1424,10 @@ test('7.4.5: the reproduction appendix follows existing deviation feedback and n
     const protocol = createStopStartProtocol(api, { directoryFor: () => f.directory, isCurrent: async () => true,
       compatibility: async () => ({ version: 1, onStart: () => () => {}, drain: async () => {}, diagnosticsEnabled: () => true }) });
     sub.after(() => protocol.dispose());
-    const state = { projectRoot: f.projectRoot, sessionId: f.sessionId, sessionKey: 'agent:main:frame-stop', agentId: 'main' };
-    const source = { runId: 'original-run', usersDigest: 'fixture-user-digest' };
     const reproduction = frameReproduction(f.runtimeV2);
+    const state = { projectRoot: f.projectRoot, sessionId: f.sessionId, sessionKey: 'agent:main:frame-stop',
+      agentId: 'main', stopFrameReproduction: reproduction };
+    const source = { runId: 'original-run', usersDigest: 'fixture-user-digest' };
     const revised = await protocol.offerOriginal({ state, source, outcome: stop, isOpen: () => true, reproduction });
     assert.equal(revised.action, 'revise');
     assertAppendix(revised.reason);
@@ -1421,6 +1436,10 @@ test('7.4.5: the reproduction appendix follows existing deviation feedback and n
     assertAppendix(prependContext);
     assert.match(prependContext, /The return expression is the unchanged input\./u);
     assert.deepEqual(await protocol.gate({ state, runId, event: { prompt: prependContext } }), { outcome: 'pass' });
+    if (hasBrief) {
+      const stale = prependContext.replace('Keep the public transform signature.', 'An unrelated UI setting.');
+      assert.equal((await protocol.gate({ state, runId, event: { prompt: stale } })).outcome, 'block');
+    }
   });
 });
 
