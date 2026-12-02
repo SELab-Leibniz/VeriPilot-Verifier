@@ -1266,9 +1266,9 @@ async function startFrameScan({ task, read, call }, { requireFrame = false } = {
   return { item, submit, finish: frameDispositions => submit('finish_stop_review', frameFinishArgs(frameDispositions)) };
 }
 
-async function saveFrameTestDeviation(submit, item, citeId) {
+async function saveFrameTestDeviation(submit, item, citeId, reason = 'The return expression is the unchanged input.') {
   await submit('submit_review', { taskId: item.taskId, verdict: 'DEVIATION',
-    reason: 'The return expression is the unchanged input.', citeIds: [citeId] });
+    reason, citeIds: [citeId] });
   return submit('submit_finding', { deviationKey: 'unchanged-value-finding', rootCauseId: 'REQUIREMENT_OMITTED',
     severity: 'warning', reason: 'The function also omits the specified addition at its entry point.',
     expectedConstraint: 'Return the input plus one.', violatedGroundTruthIds: [item.sourceId], citeIds: [citeId] });
@@ -1384,7 +1384,7 @@ test('a framed full-checklist review cannot bypass dispositions with submit_revi
 
 test('7.4.5: the reproduction appendix and related brief follow the validated deviation through native start', async t => {
   const basis = { guidance: [...frameBasis.guidance,
-    { ...frameBasis.guidance[0], id: 'G2', statement: 'An unrelated UI setting.',
+    { ...frameBasis.guidance[0], id: 'G2', statement: 'An unrelated UI setting uses sharedFixture.',
       evidence: [{ path: 'ui.mjs', startLine: 1, endLine: 1 }] }],
   scenarios: [frameBasis.scenarios[0], { ...frameBasis.scenarios[0], id: 'C1', then: 'Private review-only finding.' }] };
   for (const { review, locale, expected, stored } of [
@@ -1396,7 +1396,8 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
     const hasBrief = review && stored === 'matching';
     const { stop } = await f.run(async tools => {
       const { item, submit, finish } = await startFrameScan(tools);
-      await saveFrameTestDeviation(submit, item, await tools.read(f.source));
+      await saveFrameTestDeviation(submit, item, await tools.read(f.source),
+        'The return expression is the unchanged input. The sharedFixture exposes it.');
       await finish(hasBrief ? [
         { id: 'G1', disposition: 'DEVIATION', objectId: item.taskId },
         { id: 'G2', disposition: 'UNVERIFIED', reason: 'Outside this path.' },
@@ -1425,8 +1426,7 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
       compatibility: async () => ({ version: 1, onStart: () => () => {}, drain: async () => {}, diagnosticsEnabled: () => true }) });
     sub.after(() => protocol.dispose());
     const reproduction = frameReproduction(f.runtimeV2);
-    const state = { projectRoot: f.projectRoot, sessionId: f.sessionId, sessionKey: 'agent:main:frame-stop',
-      agentId: 'main', stopFrameReproduction: reproduction };
+    const state = { projectRoot: f.projectRoot, sessionId: f.sessionId, sessionKey: 'agent:main:frame-stop', agentId: 'main' };
     const source = { runId: 'original-run', usersDigest: 'fixture-user-digest' };
     const revised = await protocol.offerOriginal({ state, source, outcome: stop, isOpen: () => true, reproduction });
     assert.equal(revised.action, 'revise');
@@ -1435,10 +1435,10 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
     const { prependContext } = await protocol.prepare({ state, runId, reproduction });
     assertAppendix(prependContext);
     assert.match(prependContext, /The return expression is the unchanged input\./u);
-    assert.deepEqual(await protocol.gate({ state, runId, event: { prompt: prependContext } }), { outcome: 'pass' });
+    assert.deepEqual(await protocol.gate({ state, runId, reproduction, event: { prompt: prependContext } }), { outcome: 'pass' });
     if (hasBrief) {
       const stale = prependContext.replace('Keep the public transform signature.', 'An unrelated UI setting.');
-      assert.equal((await protocol.gate({ state, runId, event: { prompt: stale } })).outcome, 'block');
+      assert.equal((await protocol.gate({ state, runId, reproduction, event: { prompt: stale } })).outcome, 'block');
     }
   });
 });

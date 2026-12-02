@@ -192,6 +192,13 @@ async function enterContinuation(f, parentId = "answer", index = 0) {
 
 test("MatrixAssistant start protocol counts the observed execution once and a subsequent grouped PASS releases the whole chain", async t => {
   const f = await nativeFixture(t, "DEVIATION", { startProtocol: true });
+  await fs.appendFile(path.join(f.root, ".runtime-corrector/config.yaml"), `locale: en
+artifactCorrection:
+  originalRequirementsEnabled: true
+requirementFrame:
+  enabled: true
+  inject: false
+`);
   await f.start();
   const first = await f.stop();
   assert.equal(first.reviewStatus, "DEVIATION", JSON.stringify({ first, warnings: f.warnings }));
@@ -200,6 +207,7 @@ test("MatrixAssistant start protocol counts the observed execution once and a su
   assert(!f.dispatches[0].message.includes("M16:"), "native user message contains no stale counterevidence");
   const { ctx, gate, prepared } = await enterContinuation(f);
   assert.match(prepared.prependContext, /M16:/);
+  assert.match(prepared.prependContext, /For each deviation above:.*Before making changes, reread the original user requirements/su);
   assert.equal(gate.outcome, "pass");
   assert.equal((await f.store.inspect("session")).used, 0, "delivery and gate approval are not execution");
   const actualStart = Date.now();
