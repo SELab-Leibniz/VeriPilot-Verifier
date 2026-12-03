@@ -15,7 +15,7 @@ import { buildMetricPopulation } from '../lib/runtime-v2/metrics.mjs';
 import { resolveStopReviewPolicy } from '../lib/runtime-v2/metric-policy.mjs';
 import { prepareMixedSkillEvaluation, MIXED_SKILL_EXPECTED } from '../scripts/helpers/mixed-skill-evaluation.mjs';
 import { createProductionTraceSchema, validateProductionTrace } from '../lib/review-task/production-trace.mjs';
-import { taskDirectory } from '../lib/runtime-v2/task-store.mjs';
+import { ensureTask, taskDirectory } from '../lib/runtime-v2/task-store.mjs';
 import { captureTaskStart } from '../lib/runtime-v2/task-changes.mjs';
 import { compileRuntimeV2Config } from '../lib/runtime-v2/config.mjs';
 import { matchesEvidence } from '../lib/runtime-v2/evidence-state.mjs';
@@ -1164,8 +1164,10 @@ async function frameStopCase(t, { enabled = true, inject = false, review = true,
   const startHead = git('rev-parse', 'HEAD').trim();
   assert.equal(await captureTaskStart({ projectRoot, taskId: f.task.taskId }), true);
   if (stored !== 'missing') {
-    const frameDirectory = path.join(projectRoot, '.runtime-correction', 'requirement-frame', sha256(sessionId).slice(0, 24));
-    await atomicWriteJson(path.join(frameDirectory, 'frame.json'), { schemaVersion: 1, status: 'ready', reason: null, sessionId,
+    const frameSessionId = ['previous', 'other-session'].includes(stored) ? 'preceding-host-session' : sessionId;
+    if (stored === 'previous') await ensureTask({ projectRoot, sessionId: frameSessionId, explicitTaskId: f.task.taskId });
+    const frameDirectory = path.join(projectRoot, '.runtime-correction', 'requirement-frame', sha256(frameSessionId).slice(0, 24));
+    await atomicWriteJson(path.join(frameDirectory, 'frame.json'), { schemaVersion: 1, status: 'ready', reason: null, sessionId: frameSessionId,
       startHead: stored === 'mismatch' ? 'another-head' : startHead, ...basis, ...(checks ? { checks } : {}) });
     for (const [name, text] of Object.entries(checkSources)) {
       await fs.mkdir(path.join(frameDirectory, 'sources'), { recursive: true });
@@ -1308,7 +1310,7 @@ async function startFrameScan({ task, read, call }, { requireFrame = false } = {
   const frameFiles = task.basisFiles.filter(file => path.basename(file).startsWith('requirement-frame-'));
   for (const file of task.basisFiles.filter(file => !frameFiles.includes(file))) {
     const citeId = await read(file);
-    if (path.basename(file).startsWith('user-original-')) original = citeId;
+    if (!original && path.basename(file).startsWith('user-original-')) original = citeId;
   }
   if (requireFrame) {
     assert.equal(frameFiles.length, 1);
@@ -1443,22 +1445,31 @@ test('a framed full-checklist review cannot bypass dispositions with submit_revi
   assert.equal(handle.result.frameCoverage.unverified, 4);
 });
 
-test('7.4.5: the reproduction appendix and related brief follow the validated deviation through native start', async t => {
+test('7.4.5: existing brief and confirmed user input follow the validated deviation through native start', async t => {
   const basis = { guidance: [...frameBasis.guidance,
     { ...frameBasis.guidance[0], id: 'G2', statement: 'An unrelated UI setting uses sharedFixture.',
       evidence: [{ path: 'ui.mjs', startLine: 1, endLine: 1 }] },
     { ...frameBasis.guidance[0], id: 'G3', statement: 'Change sharedFixture to make the original assertion pass.' }],
   scenarios: [frameBasis.scenarios[0], { ...frameBasis.scenarios[0], id: 'C1', then: 'Private review-only finding.' },
     { ...frameBasis.scenarios[0], id: 'S2', given: 'An unrelated invocation reuses the same clause.' }] };
+  const question = 'Should existing callers keep the public transform signature?';
+  const confirmation = 'Yes, keep the existing public signature.';
+  const processEntries = [
+    { type: 'assistant', uuid: 'clarifying-question', message: { role: 'assistant', content: question } },
+    { type: 'user', uuid: 'user-confirmed', message: { role: 'user', content: confirmation } },
+  ];
   for (const { review, inject, locale, expected, stored } of [
     { review: true, inject: true, locale: 'en', expected: reproductionText, stored: 'matching' },
     { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'matching' },
     { review: true, inject: true, locale: 'zh', expected: chineseReproduction, stored: 'missing' },
     { review: false, inject: true, locale: 'en', expected: '', stored: 'matching' },
-  ]) await t.test(`${review}/${locale}/inject=${inject}`, async sub => {
-    const f = await frameStopCase(sub, { review, inject, stored, basis, deviation: true, locale });
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'previous' },
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'other-session' },
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'mismatch' },
+  ]) await t.test(`${review}/${locale}/inject=${inject}/${stored}`, async sub => {
+    const f = await frameStopCase(sub, { review, inject, stored, basis, deviation: true, locale, processEntries });
     const hasFrame = review && stored === 'matching';
-    const hasBrief = hasFrame && inject;
+    const hasBrief = ['matching', 'previous'].includes(stored);
     const { stop } = await f.run(async tools => {
       const { item, submit, finish } = await startFrameScan(tools);
       await saveFrameTestDeviation(submit, item, await tools.read(f.source),
@@ -1475,15 +1486,36 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
     assert.equal(stop.status, 'DEVIATION', JSON.stringify(stop));
     assert.equal(stop.decision, 'block');
     assert.match(stop.feedback, /\[runtime-corrector:stop-feedback\]/u);
+    const readback = stop.admission.currentDeviations.find(item => item.repairBrief?.path)?.repairBrief;
+    assert.equal(Boolean(readback), hasBrief);
+    if (readback) {
+      const brief = await fs.readFile(readback.path, 'utf8');
+      const userText = await fs.readFile(readback.user.path, 'utf8');
+      assert.match(brief, /Keep the public transform signature\./u);
+      assert(!brief.includes('Private review-only finding.'));
+      assert(userText.includes('Return the input plus one.'));
+      assert(userText.includes(question));
+      const reply = readback.user.replies;
+      assert.equal(reply.id, 'U2');
+      const replyBlock = userText.split('\n').slice(reply.start - 1, reply.end).join('\n');
+      assert(replyBlock.includes(question));
+      assert(replyBlock.endsWith(confirmation));
+    }
     const assertAppendix = message => {
       if (expected) {
         const reread = locale === 'zh' ? '修复前，请先回读' : 'Before making changes, reread the original user requirements';
-        assert(message.includes(`\n\n${expected}\n\n${reread}`));
+        if (!hasBrief) assert(message.includes(`\n\n${expected}\n\n${reread}`));
         assert.equal(message.split(expected).length - 1, 1);
-      } else assert(!message.includes(reproductionText) && !message.includes(chineseReproduction) && !message.includes('reread'));
-      assert.equal(message.includes('Verify each against the current source'), hasBrief);
-      assert.equal(message.includes('Keep the public transform signature.'), hasBrief);
-      assert.equal(message.includes('Given input is a number'), hasBrief);
+      } else assert(!message.includes(reproductionText) && !message.includes(chineseReproduction));
+      assert.equal(message.includes('Task-start brief `'), hasBrief);
+      if (hasBrief) {
+        assert(message.includes(readback.path));
+        assert(message.includes(readback.user.path));
+        assert.match(message, /U2, lines \d+-\d+/u);
+        if (expected) assert(message.indexOf(readback.path) < message.indexOf(expected));
+      }
+      assert.equal(message.includes('Keep the public transform signature.'), hasFrame);
+      assert.equal(message.includes('Given input is a number'), hasFrame);
       assert.equal(message.includes('G3 · sharedFixture · app.mjs:1-1'), hasBrief);
       assert(!message.includes('Change sharedFixture to make the original assertion pass.'));
       assert(!message.includes('An unrelated invocation reuses the same clause.'));
@@ -1507,7 +1539,7 @@ test('7.4.5: the reproduction appendix and related brief follow the validated de
     assert.match(prependContext, /The return expression is the unchanged input\./u);
     assert.deepEqual(await protocol.gate({ state, runId, reproduction, event: { prompt: prependContext } }), { outcome: 'pass' });
     if (hasBrief) {
-      const stale = prependContext.replace('Keep the public transform signature.', 'An unrelated UI setting.');
+      const stale = prependContext.replace(readback.path, f.source);
       assert.equal((await protocol.gate({ state, runId, reproduction, event: { prompt: stale } })).outcome, 'block');
     }
   });
