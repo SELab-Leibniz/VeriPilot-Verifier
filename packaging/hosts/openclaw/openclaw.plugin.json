@@ -128,6 +128,13 @@
         "maximum": 32,
         "description": "Optional Gateway-wide limit for concurrent RC private Agent runs, including requirement-frame workers, baseline extraction, and Stop reviewers. Queued runs keep their original deadlines."
       },
+      "agentCooldownMs": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 2147483647,
+        "default": 0,
+        "description": "Minimum delay in milliseconds between native RC private Agent runs when agentConcurrency is 1. The delay starts at native settlement and counts toward queued runs' existing deadlines."
+      },
       "finalizeReviewWaitMs": {
         "type": "integer",
         "minimum": 0,

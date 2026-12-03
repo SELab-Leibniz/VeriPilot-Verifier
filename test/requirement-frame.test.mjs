@@ -101,7 +101,8 @@ reviewers:
           const tools = new Map((toolFactory(params) ?? []).map(tool => [tool.name, tool]));
           const kind = params.prompt.startsWith('[REQUIREMENT_FRAME_SELECTOR]') ? 'selection'
             : params.prompt.startsWith('[CORRECTION_CHECK_PROPOSAL]') ? 'check' : 'proposal';
-          calls.push({ kind, params, names: [...tools.keys()] });
+          const invocation = { kind, params, names: [...tools.keys()], startedAt: performance.now() };
+          calls.push(invocation);
           const call = (name, args) => tools.get(name).execute('scripted', args, params.abortSignal);
           const args = kind === 'proposal' ? await (params.prompt.startsWith('[REQUIREMENT_FRAME_COUNTEREXAMPLE]') ? challenge : propose)({ params, call, ordinal: Number(path.basename(params.cwd).slice(-1)) })
             : kind === 'check' ? await check({ params, call, family: path.basename(params.cwd).slice('check-'.length) })
@@ -110,6 +111,7 @@ reviewers:
           await call(name, validator ? validator.validateToolArguments(tools.get(name), { name, arguments: args }) : args);
           params.onAgentToolResult({ isError: false });
           await afterSubmission({ kind, params });
+          invocation.finishedAt = performance.now();
           return { payloads: [], meta: {} };
         },
       },
@@ -504,6 +506,38 @@ test('waiting for an RC slot consumes the MA preparation budget', { timeout: 150
   await occupant;
   await f.runtime.waitForBackgroundReviews();
   assert.equal(f.calls.length, 0);
+});
+
+test('blocking MA honors the serial cooldown across the private frame runs', { timeout: 15000 }, async t => {
+  const agentCooldownMs = 80;
+  const f = await fixture(t, { blocking: true, nativeHooks: true, nativePromptBeforePersist: true, proposers: 2,
+    pluginConfig: { agentConcurrency: 1, agentCooldownMs } });
+  const request = await f.firstRequest();
+  assert.equal(request.frame?.status, 'ready');
+  assert.match(request.text, /Use the existing default/u);
+  assert.equal(f.calls.length, 4);
+  for (let index = 1; index < f.calls.length; index++) {
+    const interval = f.calls[index].startedAt - f.calls[index - 1].finishedAt;
+    assert(interval >= agentCooldownMs, 'private frame runs were only ' + interval + ' ms apart');
+  }
+  assert.deepEqual((await f.deliveries()).map(({ channel, runId }) => ({ channel, runId })),
+    [{ channel: 'run_start', runId: request.runId }]);
+});
+
+test('serial cooldown consumes the blocking MA preparation budget', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { blocking: true, nativeHooks: true, nativePromptBeforePersist: true,
+    timeoutMs: 2500, pluginConfig: { agentConcurrency: 1, agentCooldownMs: 10000 } });
+  await f.pool.run(track => {
+    const native = Promise.resolve();
+    track(native);
+    return native;
+  }, { deadlineAt: Infinity });
+  const request = await f.firstRequest();
+  assert.equal(request.text, userText);
+  assert.match(f.progress.at(-1)?.data.meta, /preparation timed out/u);
+  await f.runtime.waitForBackgroundReviews();
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(await f.deliveries(), []);
 });
 
 test('MA cancellation releases the wait and aborts the private proposal', { timeout: 15000 }, async t => {
