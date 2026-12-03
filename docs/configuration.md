@@ -801,6 +801,7 @@ reviewers:
 ```yaml
 requirementFrame:
   enabled: false
+  blocking: false
   proposers: 3
   inject: true
   review: true
@@ -813,9 +814,14 @@ requirementFrame:
 `proposers` 接受 1 至 3，`timeoutMs` 是生成过程的总时限，单位为毫秒。非法值使用上面的默认值。
 
 审查模型由 `reviewers.requirementFrame` 指定，未单独配置时沿用 `reviewers.defaults`。
-生成在后台进行，依据任务开始时的 Git 提交和用户消息。结果保存在项目状态目录的
+需求框架以任务开始时的 Git 提交和用户消息为依据。结果保存在项目状态目录的
 `requirement-frame/<会话哈希>/frame.json`。
-`inject` 控制开工简报的送达。已有框架时在真实用户回合开头送达，本回合新生成的框架则随下一次工具结果送达。终审发起续修时，只要同一任务已有匹配开工提交的简报，就提供可读路径和最多三处相关段落，并提示宿主先回读原需求条款及用户已有的确认澄清，再用当前源码核实偏差。
+
+- `blocking: false` 或省略时，MA 可先开始模型请求，RC 在后台准备需求框架。`inject: true` 时，已保存的简报可在用户回合开头送达，新生成的简报可随工具结果送达。
+- `blocking: true` 时，MA 原生聊天接纳真实用户的新回合后，首个业务模型请求会等待提议、复核、筛选和框架写入。`inject: true` 将按本轮输入重新生成的简报加入首个请求。`inject: false` 在框架结算后发出原请求。
+- 阻塞准备使用 `timeoutMs`，包括等待私有 Agent 名额的时间。MA 聊天显示准备进度；超时、生成失败或简报无可发布内容时提示原因，继续处理原请求。用户取消会结束等待并取消该回合的准备。
+
+RC 自动续修直接沿用原需求、用户已确认的澄清和当前偏差。同一任务已有匹配开工提交的简报时，续修会得到可读路径和最多三处相关段落。用户另行发送补充需求时，按新的用户回合准备。
 `review` 启用 Stop 对匹配任务开始提交的框架逐项记录处置，并在已有偏差反馈后追加复现要求。
 
 `checks` 默认 `false`。开启后额外运行“项目规则”和“验证要求”两个检查项提议者，从任务开始提交的项目文档中找出本任务会触发的规则，选中的检查项编号为 K1、K2……。每个提议者只在其指标族至少有一个开启的 Stop 指标时运行；仓库中没有 Markdown 文档时不运行。检查项进入简报，并在 `stopCorrection.originalRequirementsBasis` 开启时并入终审清单。详见 [纠偏检查体系](correction-checklist.md)。

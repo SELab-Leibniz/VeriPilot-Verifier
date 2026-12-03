@@ -31,10 +31,15 @@ const scenario = (given, confidence = 0.9, quote = 'empty input') =>
 const ordinaryProposal = () => ({ guidance: [guidance('Use the existing default')], scenarios: [] });
 const review = (item, decision = 'select') => ({ id: item.id, decision, reason: 'scripted' });
 const selectAll = items => ({ reviews: items.map(item => review(item)), finish: true });
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
 
 async function fixture(t, { repository = true, nativeHooks = false, enabled = true, proposers = 1, timeoutMs = 10000, pluginConfig = {},
   archive = true, shadowMode = false, inject = true, locale = 'en', workflowDocument = false, nativePromptBeforePersist = false,
-  checks = false, stopPolicy = '', files = {}, propose = ordinaryProposal, check = () => ({ checks: [] }), select = selectAll, challenge = () => ({ guidance: [], scenarios: [] }), afterSubmission = async () => {} } = {}) {
+  blocking, checks = false, stopPolicy = '', files = {}, propose = ordinaryProposal, check = () => ({ checks: [] }), select = selectAll, challenge = () => ({ guidance: [], scenarios: [] }), afterSubmission = async () => {} } = {}) {
   const projectRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'rc-frame-test-')));
   const cfg = path.join(projectRoot, '.runtime-corrector', 'config.yaml');
   const config = () => fs.writeFile(cfg, `version: 2
@@ -57,7 +62,7 @@ stopCorrection:
 ${stopPolicy}shadowMode: ${shadowMode}
 requirementFrame:
   enabled: ${enabled}
-  inject: ${inject}
+${blocking === undefined ? '' : `  blocking: ${blocking}\n`}  inject: ${inject}
   checks: ${checks}
   proposers: ${proposers}
   timeoutMs: ${timeoutMs}
@@ -82,7 +87,7 @@ reviewers:
   const sessionId = 'business-session', sessionKey = 'agent:main:business';
   const dir = path.join(projectRoot, '.runtime-correction', 'requirement-frame', digest(sessionId).slice(0, 24));
   const transcript = path.join(projectRoot, 'native.jsonl');
-  const messages = [{ type: 'session', id: sessionId }], calls = [], warnings = [];
+  const messages = [{ type: 'session', id: sessionId }], calls = [], warnings = [], progress = [], business = [];
   const validator = process.env.RC_OPENCLAW_HOST_ROOT ? await loadPublicToolArgumentsValidator() : null;
   let toolFactory, turn = 0;
   const api = {
@@ -114,6 +119,7 @@ reviewers:
   const sharedState = {};
   const runtime = correctionFixtureRuntime(createOpenClawRuntime)(api, {
     pluginRoot, nativeHooks, sharedState, stopStartCompatibility: async () => null,
+    compatibility: async () => ({ emitAgentEvent: event => progress.push(event), markDiagnosticSessionProgress() {} }),
   });
   t.after(async () => {
     await runtime.dispose();
@@ -121,12 +127,13 @@ reviewers:
     await fs.rm(projectRoot, { recursive: true, force: true });
   });
   const ctx = { agentId: 'main', sessionId, sessionKey, workspaceDir: projectRoot, trigger: 'user' };
-  return { projectRoot, sessionId, dir, calls, warnings, config, ctx, runtime,
+  return { projectRoot, sessionId, dir, calls, warnings, progress, business, config, ctx, runtime,
+    get pool() { return sharedState.reviewerAgentPool; },
     get state() { return sharedState.states.get(`main:${sessionId}`); },
-    async prompt(text = userText, overrides = {}) {
+    async prompt(text = userText, overrides = {}, provenance) {
       const id = `u${++turn}`;
       const message = { type: 'message', id, parentId: turn === 1 ? null : `u${turn - 1}`,
-        message: { role: 'user', content: text } };
+        message: { role: 'user', content: text, idempotencyKey: `${overrides.runId ?? id}:user`, ...(provenance ? { provenance } : {}) } };
       const saveTranscript = () => fs.writeFile(transcript, messages.map(JSON.stringify).join('\n') + '\n');
       const prompt = () => runtime.prompt({ prompt: text }, { ...ctx, runId: id, ...overrides });
       if (nativeHooks && nativePromptBeforePersist) {
@@ -139,6 +146,21 @@ reviewers:
       messages.push(message);
       if (nativeHooks) await saveTranscript();
       return prompt();
+    },
+    async firstRequest(text = userText, { signal = new AbortController().signal, runId = `u${turn + 1}`, provenance } = {}) {
+      await runtime.beforeDispatch({ sessionKey, runId, ctx: { SessionKey: sessionKey, AgentId: 'main',
+        MessageSid: runId, RawBody: text, InputProvenance: provenance } }, { abortSignal: signal });
+      // The MA agent hook carries the run identity. Cancellation belongs to chat.send.
+      await runtime.beforeModelResolve({ prompt: `Host context\n${text}` }, { ...ctx, runId });
+      if (signal.aborted) return;
+      const result = await this.prompt(text, { runId }, provenance);
+      const frame = JSON.parse(await fs.readFile(path.join(dir, 'frame.json'), 'utf8').catch(error => {
+        if (error.code === 'ENOENT') return 'null';
+        throw error;
+      }));
+      const request = { runId, text: [result?.prependContext, text].filter(Boolean).join('\n\n'), frame };
+      business.push(request);
+      return request;
     },
     toolResult(toolCallId, context = {}, result = { content: [{ type: 'text', text: 'original tool result' }], details: { kept: true } }) {
       return runtime.toolResult({ toolName: 'read', toolCallId, args: { path: 'app.js' }, result }, { ...ctx, runId: `u${turn}`, ...context });
@@ -370,10 +392,142 @@ test('9. disabled never creates the requirement-frame directory', async t => {
   assert.equal(f.calls.length, 0);
 });
 
+for (const agentConcurrency of [1, 2]) for (const inject of [true, false]) {
+  test(`MA first business request waits for frame publication (pool ${agentConcurrency}, inject ${inject})`, { timeout: 20000 }, async t => {
+    const firstProposal = deferred(), releaseProposals = deferred(), selecting = deferred(), releaseSelection = deferred();
+    let active = 0, peak = 0;
+    const f = await fixture(t, { blocking: true, inject, nativeHooks: true, nativePromptBeforePersist: true,
+      proposers: 2, timeoutMs: 16000, pluginConfig: { agentConcurrency },
+      async propose({ params, ordinal }) {
+        active++;
+        peak = Math.max(peak, active);
+        if (active === agentConcurrency) firstProposal.resolve();
+        try {
+          await releaseProposals.promise;
+          assert(params.prompt.includes(`U1: ${userText}`));
+          assert(!params.prompt.includes('Host context'));
+          return { guidance: [guidance(`Current turn hint ${ordinal}`)], scenarios: [] };
+        } finally { active--; }
+      },
+      async select(items) {
+        selecting.resolve();
+        await releaseSelection.promise;
+        return selectAll(items);
+      },
+    });
+    t.after(() => { releaseProposals.resolve(); releaseSelection.resolve(); });
+    const sending = f.firstRequest();
+    await firstProposal.promise;
+    assert.equal(f.business.length, 0);
+    assert.equal(f.progress[0]?.data.partialResult.views[0].text, 'Preparing the requirement brief');
+    releaseProposals.resolve();
+    await selecting.promise;
+    assert.equal(f.business.length, 0);
+    await assert.rejects(fs.stat(path.join(f.dir, 'frame.json')), { code: 'ENOENT' });
+    releaseSelection.resolve();
+    const request = await sending;
+    assert.equal(request.frame?.runId, request.runId);
+    assert.equal(request.frame?.status, 'ready');
+    assert.equal(request.text.includes('Current turn hint 1'), inject);
+    assert.equal(peak, agentConcurrency);
+    assert.equal(f.calls.filter(call => call.params.cwd.endsWith('counterexamples')).length, 1);
+    assert.equal(f.calls.filter(call => call.kind === 'selection').length, 1);
+    assert.equal(await f.toolResult('after-first-model-request'), undefined);
+    assert.deepEqual((await f.deliveries()).map(({ channel, runId }) => ({ channel, runId })),
+      inject ? [{ channel: 'run_start', runId: request.runId }] : []);
+  });
+}
+
+for (const [blocking, agentConcurrency] of [[undefined, 1], [false, 2]]) {
+  test(`asynchronous MA starts its business request with RC still preparing (pool ${agentConcurrency})`, { timeout: 15000 }, async t => {
+    const entered = deferred(), release = deferred();
+    const f = await fixture(t, { blocking, pluginConfig: { agentConcurrency }, nativeHooks: true, async propose() {
+      entered.resolve();
+      await release.promise;
+      return ordinaryProposal();
+    } });
+    t.after(release.resolve);
+    const first = await f.firstRequest();
+    await entered.promise;
+    assert.equal(first.text, userText);
+    assert.equal(first.frame, null);
+    assert.equal(f.progress.length, 0);
+    release.resolve();
+    assert.equal((await f.frame()).status, 'ready');
+  });
+}
+
+test('a new MA user request gets a fresh brief, and an RC repair skips preparation', { timeout: 20000 }, async t => {
+  const f = await fixture(t, { blocking: true, nativeHooks: true, nativePromptBeforePersist: true, propose: ({ params }) => {
+    const statement = params.prompt.includes('U2: Add the second requirement.') ? 'Second turn hint' : 'First turn hint';
+    return { guidance: [guidance(statement)], scenarios: [] };
+  } });
+  const first = await f.firstRequest();
+  assert.match(first.text, /First turn hint/u);
+  const runId = `rc-stop-${'a'.repeat(64)}`;
+  const repair = await f.firstRequest('Continue the original correction', { runId, provenance: { kind: 'internal_system' } });
+  assert.equal(repair.text, 'Continue the original correction');
+  assert.equal(repair.frame.runId, first.runId);
+  assert.equal(f.calls.length, 3);
+  const second = await f.firstRequest('Add the second requirement.');
+  assert.match(second.text, /Second turn hint/u);
+  assert.doesNotMatch(second.text, /First turn hint/u);
+  assert.equal(second.frame.userMessageCount, 2);
+  assert.equal(f.calls.length, 6);
+});
+
+for (const fail of ['empty', 'model']) {
+  test(`MA resumes its original input after ${fail} preparation`, { timeout: 15000 }, async t => {
+    const f = await fixture(t, { blocking: true, nativeHooks: true, nativePromptBeforePersist: true, propose() {
+      if (fail === 'model') throw new Error('scripted model failure');
+      return { guidance: [], scenarios: [] };
+    } });
+    const request = await f.firstRequest();
+    assert.equal(request.text, userText);
+    assert.equal(request.frame.reason, fail === 'empty' ? 'NO_VALID_ITEM' : 'MODEL_FAILED');
+    assert.match(f.progress.at(-1)?.data.meta, fail === 'empty' ? /no publishable brief/u : /generation failed/u);
+    assert.deepEqual(await f.deliveries(), []);
+  });
+}
+
+test('waiting for an RC slot consumes the MA preparation budget', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { blocking: true, nativeHooks: true, nativePromptBeforePersist: true,
+    timeoutMs: 2500, pluginConfig: { agentConcurrency: 1 } });
+  const locked = deferred(), release = deferred();
+  const occupant = f.pool.run(() => { locked.resolve(); return release.promise; }, { deadlineAt: Date.now() + 12000 });
+  t.after(release.resolve);
+  await locked.promise;
+  const request = await f.firstRequest();
+  assert.equal(request.text, userText);
+  assert.match(f.progress.at(-1)?.data.meta, /preparation timed out/u);
+  release.resolve();
+  await occupant;
+  await f.runtime.waitForBackgroundReviews();
+  assert.equal(f.calls.length, 0);
+});
+
+test('MA cancellation releases the wait and aborts the private proposal', { timeout: 15000 }, async t => {
+  const started = deferred(), abort = new AbortController();
+  const f = await fixture(t, { blocking: true, nativeHooks: true, nativePromptBeforePersist: true,
+    pluginConfig: { agentConcurrency: 1 }, async propose({ params }) {
+      started.resolve(params.abortSignal);
+      await delay(10000, undefined, { signal: params.abortSignal });
+    } });
+  const sending = f.firstRequest(userText, { signal: abort.signal });
+  const reviewerSignal = await started.promise;
+  abort.abort();
+  assert.equal(await sending, undefined);
+  await f.runtime.waitForBackgroundReviews();
+  assert.equal(reviewerSignal.aborted, true);
+  assert.equal(f.business.length, 0);
+  assert.equal(f.calls.length, 1);
+  await assert.rejects(fs.stat(path.join(f.dir, 'frame.json')), { code: 'ENOENT' });
+});
+
 test('invalid config values fall back to defaults', async t => {
-  const f = await fixture(t, { enabled: 'invalid', proposers: 0, timeoutMs: -1, checks: 'invalid' });
+  const f = await fixture(t, { enabled: 'invalid', blocking: 'invalid', proposers: 0, timeoutMs: -1, checks: 'invalid' });
   const { runtimeV2 } = await loadConfig({ cwd: f.projectRoot, pluginRoot });
-  assert.deepEqual(runtimeV2.requirementFrame, { enabled: false, proposers: 3, inject: true, review: true, checks: false, timeoutMs: 600000 });
+  assert.deepEqual(runtimeV2.requirementFrame, { enabled: false, blocking: false, proposers: 3, inject: true, review: true, checks: false, timeoutMs: 600000 });
 });
 
 test('a valid empty result runs the selector and regenerates on the next real turn', async t => {

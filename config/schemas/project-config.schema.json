@@ -615,6 +615,7 @@
       "description": "Optional OpenClaw requirement frame settings. Invalid values use the defaults below.",
       "properties": {
         "enabled": { "default": false, "description": "Boolean. Requires user message archiving." },
+        "blocking": { "default": false, "description": "Boolean. Waits for this user's MA requirement frame before the first business model request." },
         "proposers": { "default": 3, "description": "Integer from 1 through 3." },
         "inject": { "default": true, "description": "Boolean. Enables delivery when supported." },
         "review": { "default": true, "description": "Boolean. Enables Stop review use when supported." },

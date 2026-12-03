@@ -88,5 +88,6 @@ skillCorrection:
   enabled: false
 requirementFrame:
   enabled: true
+  blocking: false
   checks: true
   timeoutMs: 1200000

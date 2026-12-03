@@ -72,6 +72,8 @@ MatrixAssistant 内置的 OpenClaw 2026.7.1-2 使用公开 harness 取消接口�
 
 `requirementFrame.proposers` 表示代码提议者的数量，规则类提议者也会占用同一并发额度。`stopReviewConcurrency` 约束同时进入后台终审的会话数，默认 `3`（1–32）。不同会话可以并行终审，每轮由一个私有 Agent 读取依据、逐项提交并结算。等待额度会消耗当前阶段的时间预算，已发出的调用在宿主结束该次运行后释放额度。
 
+项目的 `requirementFrame.blocking` 控制 MA 新用户回合何时发出首个业务模型请求。MA 等待简报时无需取得 RC 私有 Agent 名额。设置 `agentConcurrency: 1` 时，私有提议、复核和筛选串行执行；异步模式允许同一回合的业务模型与这些阶段并行。详见 [需求框架配置](configuration.md#需求框架)。
+
 ## Review 超时配置
 
 宿主业务执行与 RC 语义评审使用独立时限。在宿主的 RC 插件配置中设置 `businessRunTimeoutMs: 0`，可关闭实际开始后的自动业务修复截止；准入等待、语义审查、用户取消及作用域失效检查继续生效。省略该字段时保持原有修复窗口行为。宿主自身的任务超时还须单独关闭，不能只改项目 YAML：已核验的 OpenClaw 2026.7.1-2 接受 `chat.send.timeoutMs: 0` 作为原生无任务截止模式。该宿主在内部使用平台最大安全定时器值作为无截止哨兵，不应把较短评测窗口再套在外层。
