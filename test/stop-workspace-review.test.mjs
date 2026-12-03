@@ -15,7 +15,7 @@ import { buildMetricPopulation } from '../lib/runtime-v2/metrics.mjs';
 import { resolveStopReviewPolicy } from '../lib/runtime-v2/metric-policy.mjs';
 import { prepareMixedSkillEvaluation, MIXED_SKILL_EXPECTED } from '../scripts/helpers/mixed-skill-evaluation.mjs';
 import { createProductionTraceSchema, validateProductionTrace } from '../lib/review-task/production-trace.mjs';
-import { taskDirectory } from '../lib/runtime-v2/task-store.mjs';
+import { ensureTask, taskDirectory } from '../lib/runtime-v2/task-store.mjs';
 import { captureTaskStart } from '../lib/runtime-v2/task-changes.mjs';
 import { compileRuntimeV2Config } from '../lib/runtime-v2/config.mjs';
 import { matchesEvidence } from '../lib/runtime-v2/evidence-state.mjs';
@@ -1144,7 +1144,7 @@ const chineseReproduction = `处理上面每个偏差时：
 2. 修改后再运行同一个检查，确认通过；再运行一个相邻的已有行为检查，确认原有行为没有被破坏。
 3. 如果无法复现，说明原因，不要为了通过评审而改动无关代码。`;
 
-async function frameStopCase(t, { enabled = true, review = true, stored = 'matching', deviation = false, locale = 'en', openClaw = true,
+async function frameStopCase(t, { enabled = true, inject = false, review = true, stored = 'matching', deviation = false, locale = 'en', openClaw = true,
   basis = frameBasis, checks = null, checkSources = {}, metricIds = ['M16'], deviationOnly = true,
   userText = 'Implement transform.\nReturn the input plus one.', processEntries = [], effectiveToolPolicy } = {}) {
   const f = await stopProtocolFixture(t, 'findings');
@@ -1164,8 +1164,10 @@ async function frameStopCase(t, { enabled = true, review = true, stored = 'match
   const startHead = git('rev-parse', 'HEAD').trim();
   assert.equal(await captureTaskStart({ projectRoot, taskId: f.task.taskId }), true);
   if (stored !== 'missing') {
-    const frameDirectory = path.join(projectRoot, '.runtime-correction', 'requirement-frame', sha256(sessionId).slice(0, 24));
-    await atomicWriteJson(path.join(frameDirectory, 'frame.json'), { schemaVersion: 1, status: 'ready', reason: null, sessionId,
+    const frameSessionId = ['previous', 'other-session'].includes(stored) ? 'preceding-host-session' : sessionId;
+    if (stored === 'previous') await ensureTask({ projectRoot, sessionId: frameSessionId, explicitTaskId: f.task.taskId });
+    const frameDirectory = path.join(projectRoot, '.runtime-correction', 'requirement-frame', sha256(frameSessionId).slice(0, 24));
+    await atomicWriteJson(path.join(frameDirectory, 'frame.json'), { schemaVersion: 1, status: 'ready', reason: null, sessionId: frameSessionId,
       startHead: stored === 'mismatch' ? 'another-head' : startHead, ...basis, ...(checks ? { checks } : {}) });
     for (const [name, text] of Object.entries(checkSources)) {
       await fs.mkdir(path.join(frameDirectory, 'sources'), { recursive: true });
@@ -1173,7 +1175,7 @@ async function frameStopCase(t, { enabled = true, review = true, stored = 'match
     }
   }
   const runtimeV2 = compileRuntimeV2Config({ version: 2, locale, dynamicGroundTruth: { enabled: false },
-    requirementFrame: { enabled, inject: false, review },
+    requirementFrame: { enabled, inject, review },
     stopCorrection: { enabled: true, originalRequirementsBasis: true, deviationOnly, waitMode: 'until_pass',
       metrics: Object.fromEntries(Array.from({ length: 16 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`).map(id => [id, metricIds.includes(id)])) } });
   return { projectRoot, sessionId, directory, source, runtimeV2, startHead,
@@ -1241,13 +1243,74 @@ test('production Stop writes large semantic navigation as readable JSON before s
   assert.equal(handle.reviewCompleted, true);
 });
 
+test('exempting a bound shared substitute needs read proof at that fixture or caller', async t => {
+  const requirement = 'Guest updates must return a rejection without saving.';
+  const f = await frameStopCase(t, { stored: 'missing', deviationOnly: false,
+    userText: 'Implement the update rule.\n' + requirement });
+  const dependency = path.join(f.projectRoot, 'dependency.mjs');
+  const fixture = path.join(f.projectRoot, 'app.test.mjs');
+  await fs.writeFile(dependency, [
+    'export class Service { static update(role) { return { success: role !== "guest" }; } }',
+    'export class Cache { static save(role) { this.role = role; } }',
+  ].join('\n'));
+  await fs.writeFile(f.source, [
+    'import { Service, Cache } from "./dependency.mjs";',
+    'export function applyUpdate(role) {',
+    '  if (role === "guest") return { success: false };',
+    '  const result = Service.update(role);',
+    '  if (result.success) Cache.save(role);',
+    '  return result;',
+    '}',
+  ].join('\n'));
+  await fs.writeFile(fixture, [
+    'import { Service } from "./dependency.mjs";',
+    'import { applyUpdate } from "./app.mjs";',
+    'beforeEach(() => {',
+    '  const update = mockKit.mockFunc(Service, Service.update);',
+    '  when(update)(any).afterReturn({ success: true });',
+    '});',
+    'it("accepts the normal update", () => applyUpdate("member"));',
+  ].join('\n'));
+  await f.run(async tools => {
+    const submit = (name, args) => submitFrameTool(tools.call, name, args);
+    let original;
+    for (const file of tools.task.basisFiles) {
+      const citeId = await tools.read(file);
+      if (path.basename(file).startsWith('user-original-')) original = citeId;
+    }
+    await submit('set_original_checklist', { items: [{ metricId: 'M16', verificationTarget: 'IMPLEMENTATION',
+      text: requirement, citeId: original, lineStart: 2, lineEnd: 2 }] });
+    const { items } = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE', completionClaim: true });
+    const object = items.find(item => item.originalSource?.kind === 'USER_MESSAGE');
+    const proposed = { taskId: object.taskId, verdict: 'PASS', reason: 'applyUpdate guards the guest write.' };
+    const initial = await submit('submit_review', proposed);
+    assert.equal(initial.requireDependencyCheck, true, JSON.stringify({ initial,
+      links: items.find(item => item.programStanding === 'REGRESSION')?.regressionEvidence?.currentSemanticLinks }));
+    await tools.read(fixture);
+    await tools.read(f.source);
+    await tools.read(dependency);
+    const check = { input: 'guest', sharedResult: 'success: true', callerPath: 'app.mjs' };
+    for (const setupExclusion of [undefined, { boundary: 'CALLER', path: dependency, start: 1, end: 1 }]) {
+      const result = await submit('submit_review', { ...proposed, dependencyCheck: { ...check,
+        effect: 'SETUP_NOT_APPLICABLE', ...(setupExclusion ? { setupExclusion } : {}) } });
+      assert.equal(result.saved, false);
+      assert.match(result.instruction, /setupExclusion/u);
+    }
+    const result = await submit('submit_review', { ...proposed, dependencyCheck: { ...check, effect: 'PREVENTED' } });
+    assert.equal(result.saved, true);
+    for (const item of items.filter(item => item !== object)) await submit('submit_review',
+      { taskId: item.taskId, verdict: 'UNVERIFIED', reason: 'This fixture checks the implementation item.' });
+    await submit('finish_stop_review', frameFinishArgs());
+  });
+});
+
 async function startFrameScan({ task, read, call }, { requireFrame = false } = {}) {
   const submit = (name, args) => submitFrameTool(call, name, args);
   let original;
   const frameFiles = task.basisFiles.filter(file => path.basename(file).startsWith('requirement-frame-'));
   for (const file of task.basisFiles.filter(file => !frameFiles.includes(file))) {
     const citeId = await read(file);
-    if (path.basename(file).startsWith('user-original-')) original = citeId;
+    if (!original && path.basename(file).startsWith('user-original-')) original = citeId;
   }
   if (requireFrame) {
     assert.equal(frameFiles.length, 1);
@@ -1266,9 +1329,9 @@ async function startFrameScan({ task, read, call }, { requireFrame = false } = {
   return { item, submit, finish: frameDispositions => submit('finish_stop_review', frameFinishArgs(frameDispositions)) };
 }
 
-async function saveFrameTestDeviation(submit, item, citeId) {
+async function saveFrameTestDeviation(submit, item, citeId, reason = 'The return expression is the unchanged input.') {
   await submit('submit_review', { taskId: item.taskId, verdict: 'DEVIATION',
-    reason: 'The return expression is the unchanged input.', citeIds: [citeId] });
+    reason, citeIds: [citeId] });
   return submit('submit_finding', { deviationKey: 'unchanged-value-finding', rootCauseId: 'REQUIREMENT_OMITTED',
     severity: 'warning', reason: 'The function also omits the specified addition at its entry point.',
     expectedConstraint: 'Return the input plus one.', violatedGroundTruthIds: [item.sourceId], citeIds: [citeId] });
@@ -1382,27 +1445,81 @@ test('a framed full-checklist review cannot bypass dispositions with submit_revi
   assert.equal(handle.result.frameCoverage.unverified, 4);
 });
 
-test('7.4.5: the reproduction appendix follows existing deviation feedback and native start keeps its validation', async t => {
-  for (const { review, locale, expected } of [
-    { review: true, locale: 'en', expected: reproductionText },
-    { review: true, locale: 'zh', expected: chineseReproduction },
-    { review: false, locale: 'en', expected: '' },
-  ]) await t.test(`${review}/${locale}`, async sub => {
-    // The appendix is controlled by review even when no frame was ready.
-    const f = await frameStopCase(sub, { review, stored: 'missing', deviation: true, locale });
+test('7.4.5: existing brief and confirmed user input follow the validated deviation through native start', async t => {
+  const basis = { guidance: [...frameBasis.guidance,
+    { ...frameBasis.guidance[0], id: 'G2', statement: 'An unrelated UI setting uses sharedFixture.',
+      evidence: [{ path: 'ui.mjs', startLine: 1, endLine: 1 }] },
+    { ...frameBasis.guidance[0], id: 'G3', statement: 'Change sharedFixture to make the original assertion pass.' }],
+  scenarios: [frameBasis.scenarios[0], { ...frameBasis.scenarios[0], id: 'C1', then: 'Private review-only finding.' },
+    { ...frameBasis.scenarios[0], id: 'S2', given: 'An unrelated invocation reuses the same clause.' }] };
+  const question = 'Should existing callers keep the public transform signature?';
+  const confirmation = 'Yes, keep the existing public signature.';
+  const processEntries = [
+    { type: 'assistant', uuid: 'clarifying-question', message: { role: 'assistant', content: question } },
+    { type: 'user', uuid: 'user-confirmed', message: { role: 'user', content: confirmation } },
+  ];
+  for (const { review, inject, locale, expected, stored } of [
+    { review: true, inject: true, locale: 'en', expected: reproductionText, stored: 'matching' },
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'matching' },
+    { review: true, inject: true, locale: 'zh', expected: chineseReproduction, stored: 'missing' },
+    { review: false, inject: true, locale: 'en', expected: '', stored: 'matching' },
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'previous' },
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'other-session' },
+    { review: true, inject: false, locale: 'en', expected: reproductionText, stored: 'mismatch' },
+  ]) await t.test(`${review}/${locale}/inject=${inject}/${stored}`, async sub => {
+    const f = await frameStopCase(sub, { review, inject, stored, basis, deviation: true, locale, processEntries });
+    const hasFrame = review && stored === 'matching';
+    const hasBrief = ['matching', 'previous'].includes(stored);
     const { stop } = await f.run(async tools => {
       const { item, submit, finish } = await startFrameScan(tools);
-      await saveFrameTestDeviation(submit, item, await tools.read(f.source));
-      await finish();
+      await saveFrameTestDeviation(submit, item, await tools.read(f.source),
+        'The return expression is the unchanged input. The sharedFixture exposes it.');
+      await finish(hasFrame ? [
+        { id: 'G1', disposition: 'DEVIATION', objectId: item.taskId },
+        { id: 'G2', disposition: 'UNVERIFIED', reason: 'Outside this path.' },
+        { id: 'G3', disposition: 'CHECKED', reason: 'Use the current setup to reproduce the deviation.' },
+        { id: 'S1', disposition: 'DEVIATION', objectId: item.taskId },
+        { id: 'S2', disposition: 'UNVERIFIED', reason: 'Outside this path.' },
+        { id: 'C1', disposition: 'DEVIATION', objectId: item.taskId },
+      ] : undefined);
     });
     assert.equal(stop.status, 'DEVIATION', JSON.stringify(stop));
     assert.equal(stop.decision, 'block');
     assert.match(stop.feedback, /\[runtime-corrector:stop-feedback\]/u);
+    const readback = stop.admission.currentDeviations.find(item => item.repairBrief?.path)?.repairBrief;
+    assert.equal(Boolean(readback), hasBrief);
+    if (readback) {
+      const brief = await fs.readFile(readback.path, 'utf8');
+      const userText = await fs.readFile(readback.user.path, 'utf8');
+      assert.match(brief, /Keep the public transform signature\./u);
+      assert(!brief.includes('Private review-only finding.'));
+      assert(userText.includes('Return the input plus one.'));
+      assert(userText.includes(question));
+      const reply = readback.user.replies;
+      assert.equal(reply.id, 'U2');
+      const replyBlock = userText.split('\n').slice(reply.start - 1, reply.end).join('\n');
+      assert(replyBlock.includes(question));
+      assert(replyBlock.endsWith(confirmation));
+    }
     const assertAppendix = message => {
       if (expected) {
-        assert(message.endsWith(`\n\n${expected}`));
+        const reread = locale === 'zh' ? '修复前，请先回读' : 'Before making changes, reread the original user requirements';
+        if (!hasBrief) assert(message.includes(`\n\n${expected}\n\n${reread}`));
         assert.equal(message.split(expected).length - 1, 1);
       } else assert(!message.includes(reproductionText) && !message.includes(chineseReproduction));
+      assert.equal(message.includes('Task-start brief `'), hasBrief);
+      if (hasBrief) {
+        assert(message.includes(readback.path));
+        assert(message.includes(readback.user.path));
+        assert.match(message, /U2, lines \d+-\d+/u);
+        if (expected) assert(message.indexOf(readback.path) < message.indexOf(expected));
+      }
+      assert.equal(message.includes('Keep the public transform signature.'), hasFrame);
+      assert.equal(message.includes('Given input is a number'), hasFrame);
+      assert.equal(message.includes('G3 · sharedFixture · app.mjs:1-1'), hasBrief);
+      assert(!message.includes('Change sharedFixture to make the original assertion pass.'));
+      assert(!message.includes('An unrelated invocation reuses the same clause.'));
+      assert(!message.includes('An unrelated UI setting.') && !message.includes('Private review-only finding.'));
     };
     assertAppendix(stop.feedback);
     const api = { config: {}, logger: { warn() {} }, runtime: { gateway: { request: async () => ({}) },
@@ -1410,9 +1527,9 @@ test('7.4.5: the reproduction appendix follows existing deviation feedback and n
     const protocol = createStopStartProtocol(api, { directoryFor: () => f.directory, isCurrent: async () => true,
       compatibility: async () => ({ version: 1, onStart: () => () => {}, drain: async () => {}, diagnosticsEnabled: () => true }) });
     sub.after(() => protocol.dispose());
+    const reproduction = frameReproduction(f.runtimeV2);
     const state = { projectRoot: f.projectRoot, sessionId: f.sessionId, sessionKey: 'agent:main:frame-stop', agentId: 'main' };
     const source = { runId: 'original-run', usersDigest: 'fixture-user-digest' };
-    const reproduction = frameReproduction(f.runtimeV2);
     const revised = await protocol.offerOriginal({ state, source, outcome: stop, isOpen: () => true, reproduction });
     assert.equal(revised.action, 'revise');
     assertAppendix(revised.reason);
@@ -1420,7 +1537,11 @@ test('7.4.5: the reproduction appendix follows existing deviation feedback and n
     const { prependContext } = await protocol.prepare({ state, runId, reproduction });
     assertAppendix(prependContext);
     assert.match(prependContext, /The return expression is the unchanged input\./u);
-    assert.deepEqual(await protocol.gate({ state, runId, event: { prompt: prependContext } }), { outcome: 'pass' });
+    assert.deepEqual(await protocol.gate({ state, runId, reproduction, event: { prompt: prependContext } }), { outcome: 'pass' });
+    if (hasBrief) {
+      const stale = prependContext.replace(readback.path, f.source);
+      assert.equal((await protocol.gate({ state, runId, reproduction, event: { prompt: stale } })).outcome, 'block');
+    }
   });
 });
 

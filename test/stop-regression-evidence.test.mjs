@@ -113,7 +113,7 @@ async function project(root, { broken = true } = {}) {
 }
 
 async function regressionStop(t, { broken = true, regressionCheck, script, request = REQUEST, mutateProject, afterStart,
-  deviationOnly = true, beforeReview }) {
+  deviationOnly = true, beforeReview, directReview }) {
   const f = await stopProtocolFixture(t, 'findings');
   await fs.unlink(f.input.request.groundTruthPath);
   await project(f.root, { broken: broken && !afterStart });
@@ -131,6 +131,10 @@ async function regressionStop(t, { broken = true, regressionCheck, script, reque
       try {
         await beforeReview?.(f.root, api.brief.attempt);
         await api.readAll();
+        if (directReview) {
+          await directReview(api);
+          return;
+        }
         const userPath = api.brief.task.basisFiles.find(file => path.basename(file).startsWith('user-original-'));
         const original = (await api.read(userPath)).details.citation.citeId;
         if (api.brief.attempt === 1) await api.submit('set_original_checklist', { items: [{ metricId: 'M16', text: 'Offer a 24-character password length option.',
@@ -196,6 +200,25 @@ test('complete review runs original regression before the first model scope and 
   assert(result.stop.review.regressionCheck.cases.some(row => row.verdict === 'REGRESSION'));
   assert.match(result.stop.feedback, /DEVIATION M16:standing-/u);
   assert.equal(await fs.readFile(path.join(f.root, 'test/settings.test.mjs'), 'utf8'), TESTS);
+});
+
+test('a direct regression receipt is available for a short original without acceptance annexes', async t => {
+  const { result } = await regressionStop(t, {
+    regressionCheck: { enabled: true, command: [process.execPath, 'tools/check.mjs'], maxOutputBytes: 2048 },
+    directReview: async ({ brief, read, submit }) => {
+      const taskId = /as (M16:standing-[a-f0-9]+)/u.exec(brief.instruction)?.[1];
+      assert(taskId, 'the program announces its direct regression item');
+      const production = (await read('src/settings.mjs')).details.citation.citeId;
+      const taskStartTest = (await read('test/settings.test.mjs')).details.citation.citeId;
+      const receipt = await submit('submit_review', { stopClassification: SCOPE.stopClassification, completionClaim: SCOPE.completionClaim, taskId,
+        verdict: 'DEVIATION', citeIds: [production, taskStartTest],
+        reason: 'The unsupported input now produces an invalid index, although the original request only adds an allowed option.' });
+      assert.equal(receipt.deferred, true);
+    },
+  });
+  assert(result.stop.review.metricObjectJudgements.some(row =>
+    row.objectId.startsWith('M16:standing-') && row.judgement === 'DEVIATION'));
+  assert.match(result.stop.feedback, /DEVIATION M16:standing-/u);
 });
 
 test('an early original-test result cannot certify a candidate changed before model review', async t => {

@@ -115,6 +115,23 @@ test('the session message log keeps user messages that a rewritten transcript dr
   assert.deepEqual(other, [], 'logs never cross sessions');
 });
 
+test('repair readback retains the question paired with an actual user confirmation after compaction', async t => {
+  const root = await project(t);
+  const question = 'Should the existing interface stay compatible?';
+  const entries = [
+    { type: 'assistant', uuid: 'q1', message: { content: question } },
+    { type: 'user', uuid: 'u1', message: { content: 'Yes, keep it compatible.' } },
+    { type: 'assistant', uuid: 'q2', message: { content: 'Use the other interface?' } },
+    { type: 'user', uuid: 'tool', message: { content: [{ type: 'tool_result', content: 'Yes.' }] } },
+  ];
+  await recordUserMessages({ projectRoot: root, sessionId: 's', snapshot: { entries } });
+  const messages = await recordUserMessages({ projectRoot: root, sessionId: 's', includeReplyContext: true });
+  assert.deepEqual(messages, [{
+    ref: 'transcript:u1', timestamp: null, text: 'Yes, keep it compatible.',
+    replyContext: question, retainedAfterCompaction: true,
+  }]);
+});
+
 test('original message files stay complete while the inline copy is bounded', async t => {
   const root = await project(t);
   const long = 'L'.repeat(5000);
