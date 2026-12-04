@@ -1,6 +1,6 @@
 # Runtime Corrector
 
-[中文](README.md) · [Documentation](docs/README.md)
+[中文](README.md) · [Documentation](docs/README.md) · [Configuration](#configuration)
 
 Runtime Corrector checks artifacts, source-bound requirements and completion evidence while a host agent works. It returns confirmed deviations to that agent and does not apply patches to business files itself. Version 1 provides rules, schemas, workflow edges and isolated semantic review. Opt-in version 2 adds Ground Truth, Skill monitoring and bounded Stop correction.
 
@@ -29,6 +29,73 @@ node <plugin>/scripts/cli.mjs check docs/requirements.md --cwd <project> --forma
 ```
 
 The CLI performs deterministic checks and returns pending semantic work. Host hooks launch isolated reviews. Copy the [minimal project](examples/simple-project/) or [Stop configuration](examples/stop-metric-switches/.runtime-corrector/config.yaml) for a starting point.
+
+## Configuration
+
+The project YAML controls what RC checks and when MatrixAssistant (MA) starts the current turn. The Gateway JSON controls how private RC agents queue. You can adjust the two independently.
+
+### Project configuration
+
+Edit `.runtime-corrector/config.yaml` from the project root. Initialize the project first if needed. Merge the fields you need into the existing file and keep the project's rules.
+
+- `enabled` controls correction for the whole project. `sessionDefaults.enabled` supplies the initial setting for newly registered sessions. In MA or OpenClaw, use `/rc-session on`, `/rc-session off`, and `/rc-session status` for an existing session.
+- `enabledStages`, `artifacts`, and `stopCorrection` select the stages, artifact types, and Stop review scope. Use `stopCorrection.metrics` to toggle individual review metrics.
+- `reviewers.defaults` and `reviewers.<role>` configure reviewer models, time limits, and output budgets. Role settings take precedence over reviewer defaults. See the [project configuration reference](docs/configuration.md) for all fields.
+
+#### Requirement clarification and blocking startup
+
+Merge the following fragment into a v2 project configuration to make MA wait for the current brief before sending its first business model request. Frame generation also requires user message recording. The example enables recording with `stopCorrection.originalRequirementsBasis`. You can also use `artifactCorrection.originalRequirementsEnabled`.
+
+```yaml
+version: 2
+stopCorrection:
+  originalRequirementsBasis: true
+requirementFrame:
+  enabled: true
+  blocking: true
+  inject: true
+  timeoutMs: 600000
+```
+
+- `requirementFrame.enabled` controls frame generation and defaults to `false` when omitted.
+- `requirementFrame.blocking` defaults to `false`. MA starts as usual while RC prepares the frame in the background. With `true`, MA waits for proposals, review, selection, and the frame write when it accepts a new user turn.
+- `requirementFrame.inject` defaults to `true`. With blocking enabled, the first business model request includes a brief generated from that turn's input. With blocking off, a brief can still be delivered at turn start or with a tool result. With blocking on and injection off, MA waits for frame settlement and sends the original request. An administrator can initialize the host's prompt injection permission with `/rc-setup`.
+- `requirementFrame.timeoutMs` is the total preparation budget in milliseconds. The default is `600000` (10 minutes). Queueing and cooldown count toward the budget. A shorter host hook deadline takes precedence.
+- `requirementFrame.proposers` sets the number of code proposers. Use `1` through `3`, with `3` as the default. `requirementFrame.review` defaults to `true` and includes a matching frame in Stop review. `requirementFrame.checks` defaults to `false`. Enabling it adds project rule and verification checks for the enabled Stop metrics.
+
+MA shows preparation progress in the chat while the turn waits. If preparation times out, fails, or produces no publishable brief, MA reports the reason and continues with the original request. Cancelling the turn ends both the wait and preparation.
+
+The initialization template explicitly enables frame generation and checks and sets `requirementFrame.timeoutMs` to `1200000` (20 minutes). Set `reviewers.requirementFrame.model` to choose a model for this work. Otherwise it uses the reviewer default. An automatic correction run uses the original requirements, confirmed clarifications, and the current deviation. A separately submitted follow-up starts preparation for a new user turn. See the [requirement frame reference](docs/configuration.md#需求框架).
+
+### Gateway configuration
+
+Edit the `openclaw.json` read by the current Gateway. The default is `.openclaw/openclaw.json` under the user's home directory. Use `OPENCLAW_CONFIG_PATH` if it is set. If only `OPENCLAW_STATE_DIR` is set, edit `openclaw.json` in that state directory. For MA, use the configuration for its bundled Gateway.
+
+Merge these values into `plugins.entries.runtime-corrector.config`, then restart that Gateway. This example runs private RC agents one at a time with a minimum interval of one second between runs.
+
+```json
+{
+  "plugins": {
+    "entries": {
+      "runtime-corrector": {
+        "config": {
+          "agentConcurrency": 1,
+          "agentCooldownMs": 1000,
+          "stopReviewConcurrency": 3
+        }
+      }
+    }
+  }
+}
+```
+
+- `agentConcurrency` caps concurrent private RC agents in one Gateway. It accepts integers from `1` through `32`. Requirement clarification, baseline extraction, and Stop reviewers share the slots. Set it to `1` for serial execution. Omitting it keeps each stage's existing scheduling rules.
+- `agentCooldownMs` applies when `agentConcurrency` is `1`. It accepts integer milliseconds from `0` through `2147483647` and defaults to `0`. The cooldown starts when the previous native run settles. The first agent can start immediately.
+- `stopReviewConcurrency` caps the number of sessions that can enter background Stop review. It accepts integers from `1` through `32` and defaults to `3`. Stop reviewers also use the shared private agent slots.
+- `reviewerModel` selects a `provider/model` configured in the host. `reviewerTimeoutMs`, `hookTimeoutMs`, and `businessRunTimeoutMs` set the reviewer limit, the RC review and reply-wait budget, and the business correction execution limit in milliseconds.
+- `approvals.mode` and `approvals.confirmationTimeoutMs` set the default mode and confirmation wait for RC background approvals. See the [host guide](docs/openclaw.md) and the [plugin configuration schema](packaging/hosts/openclaw/openclaw.plugin.json) for the remaining options.
+
+A private RC agent holds its slot from admission until its native run settles. The slots remain available to private RC work while MA waits. Each Gateway schedules independently. To keep RC serial while letting MA start as usual, set the project's `requirementFrame.blocking` to `false`. See [concurrency and cooldown](docs/openclaw.md#rc-agent-并行度).
 
 ## Example: enable correction for coding, disable it for review
 

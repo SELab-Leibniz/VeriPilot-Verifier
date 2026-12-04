@@ -1,6 +1,6 @@
 # Runtime Corrector（运行时纠偏器）
 
-[English](README.en.md) · [文档导航](docs/README.md)
+[English](README.en.md) · [文档导航](docs/README.md) · [配置](#配置)
 
 在宿主 Agent 工作时检查产物、需求基线和完成证据，将有依据的偏差交回主 Agent 修复。插件保留 Claude Code、CodeAgent 和 OpenClaw 三种宿主；默认构建面向 MatrixAssistant 的 OpenClaw 产物。
 
@@ -60,6 +60,73 @@ node <插件目录>/scripts/cli.mjs check docs/requirements.md --cwd <项目目�
 ```
 
 CLI `check` 执行确定性检查并返回待执行的语义审阅请求；宿主 Hook 才负责启动隔离审阅。可以直接复制 [最小规则项目](examples/simple-project/) 或 [Stop 配置](examples/stop-metric-switches/.runtime-corrector/config.yaml)。详细步骤见 [快速开始](docs/tutorial.md)。
+
+## 配置
+
+项目 YAML 决定检查哪些内容，以及 MatrixAssistant（MA）何时开始本轮工作。Gateway JSON 决定 RC 私有 Agent 如何排队。可以独立调整这两处。
+
+### 项目配置
+
+在项目根目录编辑 `.runtime-corrector/config.yaml`。首次使用时先初始化项目。将需要的字段合并到现有配置中，保留项目已有的规则。
+
+- `enabled` 控制整个项目的纠偏开关。`sessionDefaults.enabled` 决定首次登记的会话默认开关。在 MA / OpenClaw 中，可用 `/rc-session on`、`/rc-session off` 和 `/rc-session status` 管理已有会话。
+- `enabledStages`、`artifacts` 和 `stopCorrection` 决定检查阶段、产物类型和 Stop 审查范围。`stopCorrection.metrics` 可以逐项开关验收指标。
+- `reviewers.defaults` 和 `reviewers.<角色>` 设置评审模型、时限和输出预算。角色设置优先于评审默认值。完整字段见[项目配置参考](docs/configuration.md)。
+
+#### 需求澄清与阻塞启动
+
+在 v2 项目配置中合并以下片段，让 MA 等待本轮简报后发出首个业务模型请求。生成框架还需要记录用户消息。示例通过 `stopCorrection.originalRequirementsBasis` 开启记录，也可以用 `artifactCorrection.originalRequirementsEnabled`。
+
+```yaml
+version: 2
+stopCorrection:
+  originalRequirementsBasis: true
+requirementFrame:
+  enabled: true
+  blocking: true
+  inject: true
+  timeoutMs: 600000
+```
+
+- `requirementFrame.enabled` 控制是否生成需求框架，省略时为 `false`。
+- `requirementFrame.blocking` 默认为 `false`。MA 按原有流程开始工作，RC 在后台准备框架。设为 `true` 后，MA 接纳真实的新用户回合时，会等提议、复核、筛选和框架写入结束。
+- `requirementFrame.inject` 默认为 `true`。开启阻塞时，首个业务模型请求会带上根据本轮输入生成的简报。关闭阻塞时，简报仍可按原有时机随回合或工具结果送达。只开启阻塞并将注入设为 `false` 时，MA 等框架结算后发出原请求。管理员可通过 `/rc-setup` 初始化宿主的提示注入权限。
+- `requirementFrame.timeoutMs` 是准备总预算，单位为毫秒，缺省为 `600000`（10 分钟）。排队和冷却都计入预算。若宿主 Hook 的时限更短，以较短的时限为准。
+- `requirementFrame.proposers` 设置代码提议者数量，取值为 `1` 到 `3`，默认 `3`。`requirementFrame.review` 默认为 `true`，将匹配的框架纳入 Stop 审查。`requirementFrame.checks` 默认为 `false`，开启后会根据启用的 Stop 指标生成项目规则和验证检查项。
+
+阻塞期间，MA 聊天会显示准备进度。超时、生成失败或简报无可发布内容时，MA 提示原因后继续处理原请求。用户取消会结束本轮等待和准备。
+
+初始化模板显式开启框架和检查项，并将 `requirementFrame.timeoutMs` 设为 `1200000`（20 分钟）。可用 `reviewers.requirementFrame.model` 单独指定框架模型，省略时沿用评审默认模型。自动续修沿用原需求、已确认的澄清和当前偏差。用户另发补充需求时，按新回合准备。[需求框架字段与行为](docs/configuration.md#需求框架)
+
+### Gateway 配置
+
+编辑当前 Gateway 读取的 `openclaw.json`。默认文件位于用户目录下的 `.openclaw/openclaw.json`。若设置了 `OPENCLAW_CONFIG_PATH`，使用它指向的文件。若只设置了 `OPENCLAW_STATE_DIR`，使用该状态目录下的 `openclaw.json`。在 MA 中应编辑其内置 Gateway 的配置。
+
+将以下值合并到 `plugins.entries.runtime-corrector.config`，然后重启对应的 Gateway。例子让一个 Gateway 内的 RC 私有 Agent 串行执行，两次运行之间至少间隔一秒。
+
+```json
+{
+  "plugins": {
+    "entries": {
+      "runtime-corrector": {
+        "config": {
+          "agentConcurrency": 1,
+          "agentCooldownMs": 1000,
+          "stopReviewConcurrency": 3
+        }
+      }
+    }
+  }
+}
+```
+
+- `agentConcurrency` 是同一个 Gateway 内 RC 私有 Agent 的并发上限，接受 `1` 到 `32` 的整数。需求澄清、基线提取和 Stop 评审等任务共用名额。设为 `1` 即串行。省略时，各阶段使用原有调度规则。
+- `agentCooldownMs` 只在 `agentConcurrency` 为 `1` 时生效，接受 `0` 到 `2147483647` 的整数毫秒值，默认 `0`。冷却从上一次原生运行结算时开始。首个 Agent 可以直接启动。
+- `stopReviewConcurrency` 是同时进入后台 Stop 审查的会话数，接受 `1` 到 `32` 的整数，默认 `3`。Stop Reviewer 仍受私有 Agent 并发上限约束。
+- `reviewerModel` 选择宿主已配置的 `provider/model`。`reviewerTimeoutMs`、`hookTimeoutMs` 和 `businessRunTimeoutMs` 分别设置评审时限、RC 审查及外层回复等待预算、业务续修执行时限，单位为毫秒。
+- `approvals.mode` 和 `approvals.confirmationTimeoutMs` 设置 RC 后台审批的默认模式和确认等待时间。其他选项见[宿主指南](docs/openclaw.md)及[插件配置 Schema](packaging/hosts/openclaw/openclaw.plugin.json)。
+
+RC 私有 Agent 从取槽到原生运行结算占用名额。MA 等待期间，槽位供 RC 私有工作使用。不同 Gateway 各自调度。要让 RC 串行且 MA 继续按原流程启动，将项目的 `requirementFrame.blocking` 设为 `false`。[并发与冷却说明](docs/openclaw.md#rc-agent-并行度)
 
 ## 例子：写代码的会话开启纠偏，只做 review 的会话关闭
 
