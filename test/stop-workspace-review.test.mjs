@@ -1619,6 +1619,22 @@ test('7.4.1–3: a matching frame is mandatory and all dispositions are validate
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(handle.artifacts, 'review.json'), 'utf8')).frameCoverage, coverage);
 });
 
+test('Stop retains separate frame batches while requiring each original item before it finishes', async t => {
+  const f = await frameStopCase(t);
+  const { stop, handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const decisions = unverifiedFrame();
+    await assert.rejects(finish(decisions.slice(0, 2)), {
+      code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /Still needed S2, S3/u,
+    });
+    await assert.rejects(finish([decisions[2], decisions[2]]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED' });
+    assert.equal((await finish(decisions.slice(2))).complete, true);
+  });
+  assert.equal(stop.review.frameCoverage.total, 4);
+  assert.equal(stop.review.frameCoverage.unverified, 4);
+  assert.deepEqual(handle.result.frameCoverage.items.map(item => item.id), ['G1', 'S1', 'S2', 'S3']);
+});
+
 test('7.4.3–4: absent frames preserve the original basis, instructions and finish validation', async t => {
   let original;
   for (const [options, reason] of [
@@ -1681,6 +1697,29 @@ test('frame Stop must read the named current declaration and cite original autho
   assert.equal(handle.result.frameCoverage.items[0].evidence[0].path, f.source);
   assert.equal(handle.result.frameCoverage.items[0].contractAssessment.given, scenario.given);
   assert(handle.sourceCitations.some(item => item.usedBy?.includes('frame:S1') && item.path === f.source));
+});
+
+test('Stop retries a rejected entry without resending frame items already submitted', async t => {
+  const scenario = { ...frameBasis.scenarios[0], entryPoint: { path: 'app.mjs', symbol: 'transform' },
+    contractCell: 'branch_matrix', evidence: [{ path: 'app.mjs', startLine: 1, endLine: 1 }] };
+  const f = await frameStopCase(t, { basis: { guidance: frameBasis.guidance, scenarios: [scenario] } });
+  const alternative = path.join(f.projectRoot, 'alternative.mjs');
+  await fs.writeFile(alternative, 'export const differentTransform = input => input + 1;\n');
+  const { handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const checked = { id: 'G1', disposition: 'CHECKED', reason: 'The requested validation still runs on the original input.' };
+    const entry = { id: scenario.id, disposition: 'CHECKED', reason: 'The original entry returns input plus one.',
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'The numeric input reaches the return expression directly.' } };
+    const wrong = await tools.read(alternative);
+    await assert.rejects(finish([checked, { ...entry, citeIds: [wrong] }]), {
+      code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /exact current entry path[\s\S]*still needed\. S1/u,
+    });
+    const right = await tools.read(f.source);
+    assert.equal((await finish([{ ...entry, citeIds: [right] }])).complete, true);
+  });
+  assert.equal(handle.result.frameCoverage.checked, 2);
+  assert.deepEqual(handle.result.frameCoverage.items.map(item => item.id), ['G1', 'S1']);
+  assert.equal(handle.result.frameCoverage.items[1].evidence[0].path, f.source);
 });
 
 test('a removed source helper needs original user authority and the full current file', async t => {
