@@ -916,6 +916,30 @@ const projectCheck = (metricId, text, source, confidence = 0.9, extra = {}) => (
   verificationTarget: 'PROCESS', applicability: '', activation: 'The request changes app.js.', source, confidence, ...extra });
 const agentsLine = (line = 2) => ({ path: 'AGENTS.md', startLine: line, endLine: line });
 
+test('a check proposer can drop an out-of-family metric after field-specific feedback', async t => {
+  const rule = projectCheck('M09', 'Never edit generated files.', agentsLine(3), .9,
+    { verificationTarget: 'IMPLEMENTATION' });
+  let refusal, verificationPrompt;
+  const f = await fixture(t, { checks: true, files: { 'AGENTS.md': agentsText },
+    stopPolicy: '  metrics:\n    M09: true\n    M13: true\n    M15: false\n',
+    propose: () => ({ guidance: [], scenarios: [] }),
+    async check({ family, params, call }) {
+      if (family === 'projectRules') return { checks: [rule] };
+      verificationPrompt = params.prompt;
+      refusal = JSON.parse(toolText(await call('submit_frame_proposal', { checks: [rule] })));
+      return { checks: [] };
+    } });
+  await f.prompt();
+  const frame = await f.frame();
+  assert.equal(refusal.accepted, false);
+  assert.deepEqual(refusal.issues.map(issue => issue.pointer), ['/checks/0/metricId']);
+  assert.match(refusal.issues[0].message, /M13.*Omit.*empty checks array/u);
+  assert.match(verificationPrompt, /^- M13:/mu);
+  assert.doesNotMatch(verificationPrompt, /^- M09:/mu);
+  assert.equal(frame.proposalReview.status, 'complete');
+  assert.deepEqual(frame.checks.map(check => check.metricId), ['M09']);
+});
+
 test('check proposers scan project documents per enabled family and store task-start sources', async t => {
   const prompts = {};
   const f = await fixture(t, {

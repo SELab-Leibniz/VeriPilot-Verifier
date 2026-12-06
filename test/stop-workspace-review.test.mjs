@@ -1668,14 +1668,42 @@ test('a delivered substitute case requires its frozen setup and original invocat
     await assert.rejects(finish([first]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /E1/ });
     await assert.rejects(finish([first, { ...substitute, citeIds: [current, rewritten] }]),
       { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /frozen test setup and call/ });
-    const frozen = await tools.read(stored);
-    assert.equal((await finish([first, { ...substitute, citeIds: [current, frozen] }])).complete, true);
+    await tools.read(stored);
+    assert.equal((await finish([first, { ...substitute, citeIds: [current] }])).complete, true);
   });
   assert.equal(stop.status, 'NO_DEVIATION_FOUND');
   const checked = handle.result.frameCoverage.items.find(item => item.id === 'E1');
   assert.equal(checked.disposition, 'CHECKED');
   assert.equal(checked.originalTest.dependency, testCase.dependency);
-  assert(checked.evidence.some(ref => ref.sha256 === testCase.sha256 && ref.start <= testCase.setupLine && ref.end >= testCase.callLine));
+  const originalRanges = checked.evidence.filter(ref => ref.sha256 === testCase.sha256);
+  assert.deepEqual(originalRanges.map(ref => [ref.start, ref.end]), [[testCase.setupLine, testCase.setupLine], [testCase.callLine, testCase.callLine]]);
+  assert(originalRanges.every(ref => !ref.programPreloaded));
+});
+
+test('a delivered substitute case binds displayed frozen lines without another source read', async t => {
+  const entry = { path: 'app.mjs', symbol: 'transform' };
+  const originalLines = ['beforeEach(() => {', '  Provider.read = () => 1;', '});', 'assert.equal(transform(1), 2);'];
+  const original = originalLines.join('\r\n') + '\r\n';
+  const testCase = { path: 'test/app.test.mjs', sha256: sha256(original), title: 'preserves the caller',
+    start: 4, end: 4, setupLine: 2, setupRange: { start: 1, end: 3 }, callLine: 4, entry, dependency: 'Provider.read' };
+  const f = await frameStopCase(t, { basis: { guidance: [], scenarios: [{ ...frameBasis.scenarios[0], entryPoint: entry }],
+    originalContext: { sources: [{ path: testCase.path, sha256: testCase.sha256 }], dependencySetupCases: [testCase],
+      excerpts: [{ path: testCase.path, sha256: testCase.sha256, start: 1, end: 4,
+        text: originalLines.map((line, i) => (i + 1) + ': ' + line).join('\n') }] } },
+  checkSources: { [testCase.sha256]: original } });
+  const { stop, handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const current = await tools.read(f.source);
+    assert.match(tools.worker.systemPrompt, /taskStartCall.*assert\.equal\(transform\(1\), 2\)/u);
+    const review = { disposition: 'CHECKED', reason: 'The numeric input still reaches the original return.',
+      citeIds: [current], contractAssessment: { applicability: 'APPLICABLE',
+        trace: 'The original call passes 1 and receives 2 with the original provider setup.' } };
+    assert.equal((await finish([{ ...review, id: 'S1' }, { ...review, id: 'E1' }])).complete, true);
+  });
+  assert.equal(stop.status, 'NO_DEVIATION_FOUND');
+  const verified = handle.result.frameCoverage.items.find(item => item.id === 'E1');
+  assert.deepEqual(verified.evidence.filter(ref => ref.sha256 === testCase.sha256)
+    .map(ref => [ref.start, ref.end, ref.programPreloaded]), [[1, 3, true], [4, 4, true]]);
 });
 
 test('an existing decision cannot pass a requested change with equal outcomes', async t => {
