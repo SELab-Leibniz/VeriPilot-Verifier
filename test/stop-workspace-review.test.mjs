@@ -1695,11 +1695,47 @@ test('a removed source helper needs original user authority and the full current
     const verdict = { id: scenario.id, disposition: 'CHECKED', reason: 'The requested helper is gone.',
       contractAssessment: { applicability: 'APPLICABLE', trace: 'The requested removal is observable. The full file now only exports apply.' } };
     await assert.rejects(finish([{ ...verdict, citeIds: [removed] }]),
-      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /cite the declaration/u });
+      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /has no declaration.*cite the original user scope/u });
     const authority = await tools.read(tools.task.basisFiles.find(file => path.basename(file).startsWith('user-original-')));
     assert.equal((await finish([{ ...verdict, citeIds: [removed, authority] }])).complete, true);
   });
   assert.equal(handle.result.frameCoverage.items[0].disposition, 'CHECKED');
+});
+
+test('a refactored method can use scoped caller evidence when its old declaration was private', async t => {
+  for (const visibility of ['private', 'public']) await t.test(visibility, async sub => {
+    const original = ['export class Owner {', '  transform(input) { return this.previous(input); }',
+      '  ' + visibility + ' previous(input) { return input; }', '}', ''].join('\n');
+    const sourceHash = sha256(original);
+    const caller = { ...frameBasis.scenarios[0], entryPoint: { path: 'app.mjs', symbol: 'Owner.transform' } };
+    const removed = { id: 'E1', reviewOrigin: 'ORIGINAL_SOURCE_ENTRY', entryPoint: { path: 'app.mjs', symbol: 'Owner.previous' },
+      originalCaller: { ...caller.entryPoint, line: 2 }, evidence: [{ path: 'app.mjs', startLine: 3, endLine: 3 }] };
+    const f = await frameStopCase(sub, { userText: 'Update the existing transform flow so it applies the new value. Internal implementation may change.\nReturn the input plus one.',
+      basis: { guidance: [], scenarios: [caller], namedEntryChecks: [removed],
+        originalContext: { sources: [{ path: 'app.mjs', sha256: sourceHash }] } },
+      checkSources: { [sourceHash]: original } });
+    await fs.writeFile(f.source, ['export class Owner {', '  transform(input) { return input + 1; }',
+      '  other() { return false; }', '}', ''].join('\n'));
+    const { handle } = await f.run(async tools => {
+      const { finish } = await startFrameScan(tools);
+      const user = await tools.read(tools.task.basisFiles.find(file => path.basename(file).startsWith('user-original-')));
+      const stored = path.join(f.projectRoot, '.runtime-correction/requirement-frame', sha256(f.sessionId).slice(0, 24), 'sources', sourceHash);
+      const frozen = await tools.read(stored);
+      const currentRead = await tools.call('source_read', { path: f.source, offset: 1, limit: 2 });
+      const current = currentRead.details.citation.citeId;
+      const atCaller = { id: caller.id, disposition: 'CHECKED', citeIds: [current], reason: 'The same caller applies the new value.',
+        contractAssessment: { applicability: 'APPLICABLE', trace: 'Owner.transform returns input plus one through its current definition.' } };
+      const removedMethod = { id: removed.id, disposition: 'CHECKED', reason: 'The caller now applies the requested operation directly.',
+        contractAssessment: { applicability: 'NOT_APPLICABLE', trace: 'The original method is absent. Owner.transform now returns the updated value directly.' } };
+      await assert.rejects(finish([atCaller, { ...removedMethod, citeIds: [frozen] }]), {
+        code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /has no declaration.*cite the original user scope/u,
+      });
+      assert.equal((await finish([atCaller, { ...removedMethod, citeIds: [current, user, frozen] }])).complete, true);
+    });
+    const result = handle.result.frameCoverage.items.find(item => item.id === removed.id);
+    assert.equal(result.disposition, visibility === 'private' ? 'CHECKED' : 'UNVERIFIED');
+    if (visibility === 'private') assert(result.evidence.some(ref => ref.path === f.source && ref.programPreloaded === true));
+  });
 });
 
 test('a delivered substitute case requires its frozen setup and original invocation in Stop', async t => {
