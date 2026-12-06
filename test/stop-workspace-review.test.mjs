@@ -2066,6 +2066,53 @@ test('a full checklist review gives proposed checks ordinary verdicts without fr
   assert.deepEqual(handle.result.frameCoverage, { status: 'absent', reason: 'NO_FRAME_ITEMS' });
 });
 
+
+test('full Stop can exclude a scoped-out frame proposal without dropping independent duties', async t => {
+  const roadmap = '# Roadmap\nComplete the release: update the UI, migrate storage, and verify deployment.\n';
+  const text = roadmap.split('\n')[1];
+  const hash = sha256(roadmap);
+  const check = { ...rulesCheck('K1', 'M14', text, 2, hash), family: 'verification', verificationTarget: 'ARTIFACT' };
+  for (const independentlyExtracted of [false, true]) await t.test(independentlyExtracted ? 'independent duty' : 'proposal only', async sub => {
+    const f = await frameStopCase(sub, { deviationOnly: false, metricIds: ['M14', 'M16'],
+      basis: { guidance: [], scenarios: [] }, checks: [check], checkSources: { [hash]: roadmap } });
+    const { stop, handle } = await f.run(async tools => {
+      const submit = (name, args) => submitFrameTool(tools.call, name, args);
+      const { original, proposed: [proposal] } = await readCheckBasis(tools);
+      const items = [transformItem(original)];
+      if (independentlyExtracted) items.push({ metricId: 'M14', verificationTarget: 'ARTIFACT',
+        text, path: proposal.sourceFile, lineStart: 2, lineEnd: 2 });
+      await submit('set_original_checklist', { items });
+      const checklist = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE', completionClaim: true, limit: 20 });
+      const suggested = checklist.items.find(item => item.proposedCheck === 'K1');
+      const implementation = checklist.items.find(item => item.metricId === 'M16');
+      assert.equal(suggested.proposalOnly, independentlyExtracted ? undefined : true);
+      const reason = 'The original request only requires the transform. It does not reach the release deliverables.';
+      const scope = { taskId: suggested.taskId, verdict: 'NOT_APPLICABLE', reason, citeIds: [original],
+        citations: [{ path: proposal.sourceFile, start: 2, end: 2 }] };
+      await assert.rejects(submit('submit_review', { ...scope, taskId: implementation.taskId }), { code: 'REVIEW_ITEM_OWNERSHIP_INVALID' });
+      if (independentlyExtracted) {
+        await assert.rejects(submit('submit_review', scope), { code: 'REVIEW_ITEM_OWNERSHIP_INVALID' });
+        await submit('submit_review', { taskId: suggested.taskId, verdict: 'UNVERIFIED', reason });
+      } else {
+        assert.equal((await submit('submit_review', { ...scope, citations: [] })).code, 'PROPOSED_CHECK_SCOPE_EVIDENCE_REQUIRED');
+        assert.equal((await submit('submit_review', { ...scope, citeIds: [] })).code, 'PROPOSED_CHECK_SCOPE_EVIDENCE_REQUIRED');
+        assert.equal((await submit('submit_review', { ...scope, citations: [{ path: proposal.sourceFile, start: 1, end: 1 }] })).saved, false);
+        assert.equal((await submit('submit_review', scope)).saved, true);
+      }
+      const passed = { taskId: implementation.taskId, verdict: 'PASS', reason: 'The transform returns input + 1.' };
+      assert.equal((await submit('submit_review', passed)).saved, false);
+      assert.equal((await submit('submit_review', { ...passed, citeIds: [await tools.read(f.source)] })).saved, true);
+      assert.equal((await submit('finish_stop_review', frameFinishArgs())).complete, true);
+    });
+    const verdict = independentlyExtracted ? 'UNVERIFIED' : 'NOT_APPLICABLE';
+    assert.equal(handle.result.metricObjectJudgements.find(row => row.objectId.startsWith('M14:')).judgement, verdict);
+    const milestone = stop.report.metrics.find(metric => metric.metricId === 'M14');
+    assert.equal(milestone.status, verdict);
+    assert.equal(milestone.denominator, independentlyExtracted ? 1 : 0);
+    assert.equal(stop.verificationIncomplete === true, independentlyExtracted);
+  });
+});
+
 test('production Stop exempts a command only with program-owned nonexecuting tools and lists it separately', async t => {
   for (const capable of [false, true]) await t.test(capable ? 'fixed build tool retains UNVERIFIED' : 'verified file-only policy', async t => {
     const command = 'python scripts/check.py';
