@@ -14,6 +14,7 @@ import { handleRuntimeV2Event } from '../lib/runtime-v2/orchestrator.mjs';
 import { withTaskState } from '../lib/runtime-v2/task-store.mjs';
 import { createClaudeReviewerAgent } from '../lib/openclaw/claude-reviewer-agent.mjs';
 import { createOpenClawReviewerFactory } from '../lib/openclaw/reviewer.mjs';
+import { assertReviewerRunCompleted } from '../lib/openclaw/reviewer-policy.mjs';
 import { listNativeRuns } from '../lib/openclaw/native-runs.mjs';
 import { loadStopOriginalRequirements } from '../lib/runtime-v2/production-stop.mjs';
 
@@ -80,6 +81,20 @@ test('MA private Stop rejects a substituted Claude Code reviewer model', async t
   { tools: [], reviewer: {}, agentOptions: { cliModel: 'required-reviewer' }, env: { ...f.input.env, RC_TEST_CLI_MODE: 'unexpected-model' } }),
   { code: 'REVIEWER_MODEL_MISMATCH' });
   await assert.rejects(fs.access(sessionFile), { code: 'ENOENT' });
+});
+
+test('MA private Stop distinguishes provider context exhaustion from a generic Claude Code error', async t => {
+  const f = await fixture(t);
+  const agent = createClaudeReviewerAgent({ resolveLaunchPlan: async () => ({ executable: process.execPath, argsPrefix: [executable] }) });
+  for (const [index, message] of ['Context overflow: prompt too large for this model',
+    'This model’s maximum context length is 131072 tokens', 'Service unavailable'].entries()) {
+    const sessionId = `error-${index}`;
+    const result = await agent.run({ cwd: f.root, sessionId, sessionFile: path.join(f.root, `${sessionId}.jsonl`),
+      runId: sessionId, prompt: '{}', extraSystemPrompt: 'Check the configured reviewer model.', timeoutMs: 5000 },
+    { tools: [], reviewer: {}, env: { ...f.input.env, RC_TEST_CLI_MODE: 'provider-error', RC_TEST_CLI_ERROR: message } });
+    assert.throws(() => assertReviewerRunCompleted(result), error => error.code === 'REVIEWER_RUN_FAILED'
+      && Boolean(error.hostContextOverflow) === (index < 2));
+  }
 });
 
 test('MA private Stop preauthorizes its RC catalog through Claude Code and preserves real receipts', async t => {

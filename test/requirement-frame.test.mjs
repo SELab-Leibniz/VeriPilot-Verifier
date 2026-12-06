@@ -11,7 +11,7 @@ import { createOpenClawRuntime } from '../lib/openclaw/runtime.mjs';
 import { loadPublicToolArgumentsValidator } from '../lib/openclaw/compat-2026.7.1-2.mjs';
 import { registerTaskTools } from '../lib/openclaw/task-tools.mjs';
 import { toolText } from '../lib/review-task/source-tools.mjs';
-import { frameCheckFamilies, readStopFrame, readStopRepairFrame, validateProposal } from '../lib/runtime-v2/requirement-frame.mjs';
+import { frameCheckFamilies, readStopFrame, readStopRepairFrame, validateChecks, validateProposal } from '../lib/runtime-v2/requirement-frame.mjs';
 import { captureTaskStart, taskChanges } from '../lib/runtime-v2/task-changes.mjs';
 import { ensureTask, findTask } from '../lib/runtime-v2/task-store.mjs';
 import { atomicWriteJson, sha256 } from '../lib/runtime-v2/utils.mjs';
@@ -1074,6 +1074,23 @@ test('checks reject added details, lost conditions and long text, and the select
   assert.deepEqual(frame.checks.map(({ text, applicability, verificationTarget }) =>
     [text, applicability, verificationTarget]), [[conditional, 'Before committing or pushing', 'PROCESS'],
     [artifact, '', 'ARTIFACT']]);
+});
+
+test('check proposals inherit only the conditions that govern the cited obligation', async () => {
+  const lines = ['非平凡任务开始前，阅读设计文档。', '修改设计后，重新阅读设计文档。',
+    '任务结束时，报告已运行的检查。', '', 'When the validator is available,', '  run the public checks.'];
+  const file = agentsLine().path;
+  const entireDocument = { path: file, startLine: 1, endLine: lines.length };
+  const validate = checks => validateChecks({ checks }, 1, { metrics: ['M11'] }, new Set([file]),
+    async () => lines.length, async () => lines);
+  const report = projectCheck('M11', '报告已运行的检查。', entireDocument, .9, { applicability: '任务结束时' });
+  const run = projectCheck('M11', 'run the public checks.', entireDocument, .9, { applicability: 'When the validator is available' });
+  const accepted = await validate([report, run]);
+  assert.deepEqual(accepted.issues, []);
+  assert.deepEqual(accepted.candidates.map(row => row.text), [report.text, run.text]);
+  const rejected = await validate([{ ...report, applicability: '非平凡任务开始前' }, { ...run, applicability: '' }]);
+  assert.deepEqual(rejected.candidates, []);
+  assert.deepEqual(rejected.issues.map(row => row.message.split(': ').at(-1)), ['任务结束时', 'when the validator is available']);
 });
 
 test('a single reporting duty keeps conditional branches without turning each branch into a prerequisite', async t => {

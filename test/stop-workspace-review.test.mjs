@@ -1592,7 +1592,7 @@ test('7.4.1–3: a matching frame is mandatory and all dispositions are validate
     await reject(valid); // The checklist deviation and finding do not exist yet.
     assert.equal((await saveFrameTestDeviation(submit, item, citeId)).deviationKey, finding.objectId);
     await reject();
-    await reject(valid.slice(1));
+    await reject([checked, unsure]); // Saving a deviation does not resubmit its rejected frame disposition.
     await reject([checked, dev, unsure, checked]);
     await reject([{ ...checked, id: 'G99' }, dev, unsure, finding]);
     await reject([checked, { ...dev, objectId: 'unsaved' }, unsure, finding]);
@@ -1720,6 +1720,28 @@ test('Stop retries a rejected entry without resending frame items already submit
   assert.equal(handle.result.frameCoverage.checked, 2);
   assert.deepEqual(handle.result.frameCoverage.items.map(item => item.id), ['G1', 'S1']);
   assert.equal(handle.result.frameCoverage.items[1].evidence[0].path, f.source);
+});
+
+test('Stop keeps a validated entry citation when a rejected recap is resubmitted', async t => {
+  const scenario = { ...frameBasis.scenarios[0], entryPoint: { path: 'app.mjs', symbol: 'transform' } };
+  const f = await frameStopCase(t, { basis: { guidance: frameBasis.guidance, scenarios: [scenario] } });
+  const { handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const current = await tools.read(f.source);
+    const original = tools.task.basisFiles.find(file => path.basename(file).startsWith('user-original-'));
+    const guidance = { id: 'G1', disposition: 'CHECKED', reason: 'Validation still precedes the original calculation.' };
+    const entry = { id: scenario.id, disposition: 'CHECKED', reason: 'The original entry returns input plus one.',
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'The numeric input reaches the return expression directly.' } };
+    await assert.rejects(finish([{ ...guidance, reason: '' }, { ...entry, citeIds: [current] }]), {
+      code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /G1 needs a substantive CHECKED reason/u,
+    });
+    await assert.rejects(finish([{ ...entry, citations: [{ path: original, start: 2, end: 2 }] }]), {
+      code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /Still needed G1/u,
+    });
+    assert.equal((await finish([guidance])).complete, true);
+  });
+  assert.equal(handle.result.frameCoverage.checked, 2);
+  assert(handle.result.frameCoverage.items.find(item => item.id === scenario.id).evidence.some(ref => ref.path === f.source));
 });
 
 test('a removed source helper needs original user authority and the full current file', async t => {

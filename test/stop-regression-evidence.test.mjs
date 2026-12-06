@@ -553,6 +553,23 @@ test('remaining regression cases accept reviewer decisions without authorization
   assert.equal(f.calls[0].sessionId, f.calls[1].sessionId);
 });
 
+test('a rejected finish keeps the submitted regression case for final validation', async t => {
+  const { result } = await regressionStop(t, { request: `${REQUEST} ${AUTHORIZED_FALLBACK}`,
+    regressionCheck: { enabled: true, command: [process.execPath, 'tools/check.mjs'] },
+    script: async ({ standing, submit }) => {
+      const [failure] = standing.regressionEvidence.programRun.failureInventory.failures;
+      const reason = 'Unsupported inputs now use the requested index.';
+      await assert.rejects(submit('finish_stop_review', { summary: reason,
+        regressionCheck: { status: 'EXPLAINED', reason, cases: [{ id: failure.id, verdict: 'AUTHORIZED_CHANGE', reason }] },
+        historicalOrders: [{ objectId: standing.taskId, requiredFirstEventId: 'missing-first',
+          requiredSecondEventId: 'missing-second', historicalOnly: true, reason: 'Claimed order needs two original events.' }] }),
+      { code: 'HISTORICAL_ORDER_PROOF_INVALID' });
+      return {};
+    } });
+  assert.equal(result.stop.status, 'NO_DEVIATION_FOUND');
+  assert.equal(result.stop.review.regressionCheck.cases[0].verdict, 'AUTHORIZED_CHANGE');
+});
+
 test('a captured task start supplies original setup and source despite a later candidate test edit', async t => {
   const { result } = await regressionStop(t, { request: `${REQUEST} ${AUTHORIZED_FALLBACK}`,
     regressionCheck: { enabled: true, command: [process.execPath, 'tools/check.mjs'] },

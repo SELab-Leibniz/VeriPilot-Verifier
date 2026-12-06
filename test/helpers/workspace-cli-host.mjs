@@ -23,6 +23,10 @@ if (mode === 'unexpected-model') {
   process.exit(0);
 }
 frame({ type: 'system', subtype: 'init' });
+if (mode === 'provider-error') {
+  frame({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [process.env.RC_TEST_CLI_ERROR] });
+  process.exit(0);
+}
 const servers = JSON.parse(await fs.readFile(args[args.indexOf('--mcp-config') + 1], 'utf8')).mcpServers;
 const serverName = headless ? 'rc_private' : 'rc_stop', config = servers[serverName];
 const toolName = name => 'mcp__' + serverName + '__' + name;
