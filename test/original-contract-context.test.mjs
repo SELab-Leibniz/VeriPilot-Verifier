@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { buildSemanticGraph } from '../lib/semantic-graph.mjs';
 import { originalFailureContext, prepareOriginalContractContext } from '../lib/runtime-v2/original-contract-context.mjs';
-import { describeFrameBrief, namedEntryChecks } from '../lib/runtime-v2/requirement-frame.mjs';
+import { describeFrameBrief, frameEntryChecks, namedEntryChecks } from '../lib/runtime-v2/requirement-frame.mjs';
 
 const testSource = `import { Gate } from '../gate.js';
 const originalDispatch = Dispatcher.dispatch;
@@ -147,4 +147,64 @@ test('unavailable siblings and a context limit retain accepted excerpts and expo
   assert(context.omitted.some(excerpt => excerpt.path === 'missing.js'));
   assert(context.omitted.some(excerpt => excerpt.path === 'large.js'));
   assert(Buffer.byteLength(JSON.stringify(context)) < 5000);
+});
+
+test('original suite setup stays bound to its caller even when selection keeps only its dependency', async t => {
+  const tree = await fs.mkdtemp(path.join(os.tmpdir(), 'rc-original-setup-'));
+  t.after(() => fs.rm(tree, { recursive: true, force: true }));
+  const caller = { path: 'gate.ts', symbol: 'Gate.apply' };
+  const files = new Map([
+    [caller.path, [
+      "import { Provider } from './provider';",
+      'export class Gate {',
+      '  static apply(id: string) {',
+      '    return Provider.lookup(id);',
+      '  }',
+      '}',
+    ].join('\n')],
+    ['provider.ts', 'export class Provider {\n  static lookup(id: string) { return id !== ""; }\n}\n'],
+    ['test/gate.test.ts', [
+      "import { Gate } from '../gate';",
+      "import { Provider } from '../provider';",
+      "describe('with original substitute', () => {",
+      '  beforeEach(() => {',
+      '    replace(Provider.lookup).returns(true);',
+      '  });',
+      "  describe('nested case', () => {",
+      "    it('reads the original record', () => {",
+      "      expect(Gate.apply('existing')).toBe(true);",
+      '    });',
+      '  });',
+      '});',
+      "describe('without that substitute', () => {",
+      "  it('applies the production outcome', () => {",
+      "    expect(Gate.apply('')).toBe(false);",
+      '  });',
+      '});',
+    ].join('\n')],
+  ]);
+  for (const [file, body] of files) {
+    await fs.mkdir(path.dirname(path.join(tree, file)), { recursive: true });
+    await fs.writeFile(path.join(tree, file), body);
+  }
+  const graph = await buildSemanticGraph(tree, { snapshotPaths: files.keys(), budgetMs: 5000 });
+  const candidates = [
+    { id: 'P1-G1', type: 'guidance', contractCell: 'owner_signature',
+      statement: 'Provider.lookup owns the result.', evidence: [{ path: 'provider.ts', startLine: 2, endLine: 2 }] },
+    { id: 'P2-G1', type: 'guidance', contractCell: 'transport_integration',
+      statement: 'Gate.apply calls the provider.', evidence: [{ path: caller.path, startLine: 4, endLine: 4 }] },
+  ];
+  const originalContext = await prepareOriginalContractContext({ tree, inventory: files, graph, candidates });
+  const guidance = [{ ...candidates[0], id: 'G1', candidateId: candidates[0].id }];
+  const frame = { guidance, scenarios: [], originalContext, namedEntryChecks: namedEntryChecks(guidance, [], originalContext) };
+  const cases = frameEntryChecks(frame).filter(item => item.reviewOrigin === 'ORIGINAL_DEPENDENCY_SETUP');
+  assert.equal(cases.length, 1);
+  const [check] = cases;
+  assert.deepEqual(check.entryPoint, caller);
+  assert.equal(check.originalTest.title, 'reads the original record');
+  assert.equal(check.originalTest.dependency, 'Provider.lookup');
+  assert.equal(check.originalTest.setupLine, 5);
+  assert.equal(check.originalTest.callLine, 9);
+  assert.deepEqual(check.originalTest.setupRange, { start: 4, end: 6 });
+  assert(describeFrameBrief(frame, 'en').paragraphs.has(check.id));
 });
