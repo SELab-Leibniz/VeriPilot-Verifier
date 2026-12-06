@@ -1419,7 +1419,8 @@ test('the caller check uses the task-start shared substitute before accepting an
         contractAssessment: { applicability: 'APPLICABLE', trace: 'The guest check returns before the dependency.' } },
       { id: 'E1', disposition: 'CHECKED', reason: 'The original substitute does not bypass the caller guard.',
         citeIds: [await tools.read(f.source), await tools.read(frozen)],
-        contractAssessment: { applicability: 'APPLICABLE', trace: 'The caller rejects before a successful substitute or write can run.' } },
+        contractAssessment: { applicability: 'APPLICABLE', dependencyEffect: 'NOT_REACHED',
+          trace: 'The caller rejects before a successful substitute or write can run.' } },
     ]));
     assert.equal(finished.complete, true);
   });
@@ -1608,7 +1609,7 @@ test('frame Stop must read the named current declaration and cite original autho
     const { finish } = await startFrameScan(tools, { requireFrame: true, expectedFrame: { guidance: [], scenarios: [scenario] } });
     const tool = tools.worker.tools.find(item => item.name === 'finish_stop_review');
     const schema = tool.parameters.properties.frameDispositions.anyOf[0].items.properties.contractAssessment;
-    assert.deepEqual(Object.keys(schema.properties).sort(), ['applicability', 'comparison', 'trace']);
+    assert.deepEqual(Object.keys(schema.properties).sort(), ['applicability', 'comparison', 'dependencyEffect', 'trace']);
     assert.deepEqual(schema.required, ['applicability', 'trace']);
     const actual = { id: scenario.id, disposition: 'CHECKED', reason: 'The current original entry returns input plus one.',
       contractAssessment: { applicability: 'APPLICABLE', trace: 'The numeric input reaches the return expression directly.' } };
@@ -1704,6 +1705,57 @@ test('a delivered substitute case binds displayed frozen lines without another s
   const verified = handle.result.frameCoverage.items.find(item => item.id === 'E1');
   assert.deepEqual(verified.evidence.filter(ref => ref.sha256 === testCase.sha256)
     .map(ref => [ref.start, ref.end, ref.programPreloaded]), [[1, 3, true], [4, 4, true]]);
+});
+
+test('a preserved entry still needs to check the prohibited effect under its original substitute', async t => {
+  const entry = { path: 'app.mjs', symbol: 'transform' };
+  const quote = 'Guest updates must be rejected without saving any local record.';
+  const originalLines = [
+    'beforeEach(() => {',
+    '  replace(Dispatcher.dispatch).returns({ success: true });',
+    '});',
+    'transform("guest");',
+  ];
+  const original = originalLines.join('\n') + '\n';
+  const testCase = { path: 'test/app.test.mjs', sha256: sha256(original), title: 'preserves the caller',
+    start: 4, end: 4, setupLine: 2, setupRange: { start: 1, end: 3 }, callLine: 4,
+    entry, dependency: 'Dispatcher.dispatch' };
+  const restriction = { ...frameBasis.scenarios[0], kind: 'requirement', quote,
+    entryPoint: { path: 'dispatcher.mjs', symbol: 'Dispatcher.dispatch' } };
+  const preservation = { ...frameBasis.scenarios[0], id: 'S2', kind: 'preservation', quote, entryPoint: entry,
+    given: 'A member update', when: 'Call the existing public entry.', then: 'Save the update as before.' };
+  const f = await frameStopCase(t, { basis: { guidance: [], scenarios: [restriction, preservation],
+    originalContext: {
+      sources: [{ path: testCase.path, sha256: testCase.sha256 }],
+      dependencySetupCases: [testCase],
+      excerpts: [{ path: testCase.path, sha256: testCase.sha256, start: 1, end: 4,
+        text: originalLines.map((line, i) => (i + 1) + ': ' + line).join('\n') }],
+    } },
+  userText: quote + '\nReturn the input plus one.', checkSources: { [testCase.sha256]: original } });
+  await fs.writeFile(f.source, [
+    'export function transform(input) {',
+    '  const result = Dispatcher.dispatch(input);',
+    '  if (!result.success) return false;',
+    '  return Repository.save(input);',
+    '}',
+  ].join('\n'));
+  const { handle } = await f.run(async tools => {
+    const { item, submit, finish } = await startFrameScan(tools);
+    await submit('submit_review', { taskId: item.taskId, verdict: 'UNVERIFIED',
+      reason: 'This test isolates the original public caller.' });
+    const current = await tools.read(f.source);
+    const unresolved = [restriction, preservation].map(({ id }) => ({ id, disposition: 'UNVERIFIED', reason: 'Outside this test.' }));
+    const caller = { id: 'E1', disposition: 'CHECKED', citeIds: [current],
+      reason: 'The revised test exercises the real dispatch rejection.',
+      contractAssessment: { applicability: 'APPLICABLE',
+        trace: 'The original success substitute reaches Repository.save for the guest.' } };
+    await assert.rejects(finish([...unresolved, caller]), {
+      code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /E1:.*dependencyEffect.*without saving any local record/u,
+    });
+    const reached = { ...caller, contractAssessment: { ...caller.contractAssessment, dependencyEffect: 'REACHED' } };
+    assert.equal((await finish([...unresolved, reached])).complete, true);
+  });
+  assert.equal(handle.result.frameCoverage.items.find(item => item.id === 'E1').disposition, 'UNVERIFIED');
 });
 
 test('an existing decision cannot pass a requested change with equal outcomes', async t => {
