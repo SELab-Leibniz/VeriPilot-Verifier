@@ -37,7 +37,7 @@ Session 已选择项目后，可依次执行 `/rc-project init`、`/rc-session o
 
 外部前端可读取项目的 `.runtime-correction/session-runtime-status.json`，或调用 `rc-status`、`rc-refresh`、`rc-terminate` 脚本及对应函数，查询、即时自检或终止指定 Session 的当前轮纠偏。终止后用户待办正常接续，Session 纠偏开关保持原值。见[运行状态与控制接口](docs/session-runtime-status.md)。
 
-MatrixAssistant 的 RC 后台检查支持两种审批模式，可在 RC 运行控制台按会话切换，或由用户执行 `/rc-mode normal`、`/rc-mode unattended`、`/rc-mode status`。默认是**普通模式**：需要审批时，在所属 MA 聊天显示原生确认卡，允许后原调用继续，拒绝则阻断。**无人值守模式**仅自动授权当前会话、本次 RC 后台运行已登记的工具；未知工具仍拒绝，其他业务会话保持宿主原审批策略，宿主黑名单阻断不变。此选择不把 MA 主任务或其他插件整体切成无人值守。
+原生私有 Agent 后端支持两种审批模式，可在 RC 运行控制台按会话切换，或执行 `/rc-mode normal`、`/rc-mode unattended`、`/rc-mode status`。**普通模式**在所属 MA 聊天显示原生确认卡，用户允许后继续调用。**无人值守模式**自动授权本次 RC 后台运行已登记的工具。Claude Code 无头后端使用 RC 为本次任务预授权的工具清单。MA 主任务与续修使用宿主审批。
 
 审批转接在网关启动时接入 MA 已有的本地审计服务，不修改 MA 文件，不切换全局 `monitor` 模式。安装新包后需重启 MA；已有审批连接时拒绝中途接管。普通模式的确认等待默认最多 5 分钟，且受本次后台任务剩余时限约束；取消、过期、连接失败都拒绝原调用，迟到的确认不再生效。控制台会显示连接是否可用及待确认数量。模式由已认证用户保存，项目文档或模型消息不能切换模式。可在宿主 RC 插件配置中设置 `approvals.mode`（`normal` / `unattended`）和 `approvals.confirmationTimeoutMs`；会话选择覆盖默认值。
 
@@ -123,8 +123,8 @@ requirementFrame:
 - `agentConcurrency` 是同一个 Gateway 内 RC 私有 Agent 的并发上限，接受 `1` 到 `32` 的整数。需求澄清、基线提取和 Stop 评审等任务共用名额。设为 `1` 即串行。省略时，各阶段使用原有调度规则。
 - `agentCooldownMs` 只在 `agentConcurrency` 为 `1` 时生效，接受 `0` 到 `2147483647` 的整数毫秒值，默认 `0`。冷却从上一次原生运行结算时开始。首个 Agent 可以直接启动。
 - `stopReviewConcurrency` 是同时进入后台 Stop 审查的会话数，接受 `1` 到 `32` 的整数，默认 `3`。Stop Reviewer 仍受私有 Agent 并发上限约束。
-- `reviewerModel` 选择宿主已配置的 `provider/model`。`reviewerTimeoutMs`、`hookTimeoutMs` 和 `businessRunTimeoutMs` 分别设置评审时限、RC 审查及外层回复等待预算、业务续修执行时限，单位为毫秒。
-- `approvals.mode` 和 `approvals.confirmationTimeoutMs` 设置 RC 后台审批的默认模式和确认等待时间。其他选项见[宿主指南](docs/openclaw.md)及[插件配置 Schema](packaging/hosts/openclaw/openclaw.plugin.json)。
+- `privateAgent` 选择 RC 私有任务的执行器。MA 市场包默认用 Claude Code，无头工具由 RC 预授权。`reviewerModel` 为原生后端选择宿主的 `provider/model`。`reviewerTimeoutMs`、`hookTimeoutMs` 和 `businessRunTimeoutMs` 分别设置评审时限、RC 审查及外层回复等待预算、业务续修执行时限，单位为毫秒。 [私有 Agent 后端](docs/openclaw.md#rc-私有-agent-后端)
+- `approvals.mode` 和 `approvals.confirmationTimeoutMs` 设置原生私有 Agent 的默认审批模式和确认等待时间。 [宿主指南](docs/openclaw.md)
 
 RC 私有 Agent 从取槽到原生运行结算占用名额。MA 等待期间，槽位供 RC 私有工作使用。不同 Gateway 各自调度。要让 RC 串行且 MA 继续按原流程启动，将项目的 `requirementFrame.blocking` 设为 `false`。[并发与冷却说明](docs/openclaw.md#rc-agent-并行度)
 

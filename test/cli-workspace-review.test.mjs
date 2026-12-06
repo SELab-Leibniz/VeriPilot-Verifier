@@ -12,6 +12,10 @@ import { loadReviewCheckpoint } from '../lib/review-task/history-memory.mjs';
 import { compileRuntimeV2Config } from '../lib/runtime-v2/config.mjs';
 import { handleRuntimeV2Event } from '../lib/runtime-v2/orchestrator.mjs';
 import { withTaskState } from '../lib/runtime-v2/task-store.mjs';
+import { createClaudeReviewerAgent } from '../lib/openclaw/claude-reviewer-agent.mjs';
+import { createOpenClawReviewerFactory } from '../lib/openclaw/reviewer.mjs';
+import { listNativeRuns } from '../lib/openclaw/native-runs.mjs';
+import { loadStopOriginalRequirements } from '../lib/runtime-v2/production-stop.mjs';
 
 const executable = fileURLToPath(new URL('./helpers/workspace-cli-host.mjs', import.meta.url));
 async function fixture(t) {
@@ -54,6 +58,96 @@ for (const host of [claude, codeagent]) test(`${host.host}: shared Stop uses rea
   assert(checkpoint.citations.length > 0);
   assert.equal((await fs.readdir(handle.artifacts)).some(name => name.startsWith('cli-mcp-')), false);
   await handle.close();
+});
+
+function privateStopFactory(f) {
+  const privateReviewerAgent = createClaudeReviewerAgent({
+    resolveLaunchPlan: async () => ({ executable: process.execPath, argsPrefix: [executable] }),
+  });
+  f.api.runtime.agent.runEmbeddedAgent = () => assert.fail('A private Stop reviewer reached the MA Agent.');
+  return createOpenClawReviewerFactory(f.api, {
+    privateReviewerAgent, env: f.input.env,
+    approvalBridge: { bind() { assert.fail('A preauthorized private Stop tool requested MA approval.'); } },
+  });
+}
+
+test('MA private Stop rejects a substituted Claude Code reviewer model', async t => {
+  const f = await fixture(t);
+  const agent = createClaudeReviewerAgent({ resolveLaunchPlan: async () => ({ executable: process.execPath, argsPrefix: [executable] }) });
+  const sessionFile = path.join(f.root, 'substituted-model.jsonl');
+  await assert.rejects(agent.run({ cwd: f.root, sessionId: 'id', sessionFile, runId: 'run', prompt: '{}',
+    extraSystemPrompt: 'Check the configured reviewer model.', timeoutMs: 5000 },
+  { tools: [], reviewer: {}, agentOptions: { cliModel: 'required-reviewer' }, env: { ...f.input.env, RC_TEST_CLI_MODE: 'unexpected-model' } }),
+  { code: 'REVIEWER_MODEL_MISMATCH' });
+  await assert.rejects(fs.access(sessionFile), { code: 'ENOENT' });
+});
+
+test('MA private Stop preauthorizes its RC catalog through Claude Code and preserves real receipts', async t => {
+  const f = await fixture(t);
+  f.input.env.RC_TEST_CLI_MODE = 'schema-retry';
+  const handle = await privateStopFactory(f)({ ...f.input, reviewerRuntime: undefined });
+  try {
+    assert.equal(handle.result.metricObjectJudgements[0].judgement, 'PASS');
+    assert(handle.sourceCitations.some(citation => citation.path === f.file));
+    const runs = await listNativeRuns(f.root, f.task.taskId);
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].reviewAgent, 'claude-code');
+    assert.equal(runs[0].status, 'SETTLED');
+    const rows = (await fs.readFile(runs[0].sessionFile, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(rows[0].reviewAgent, 'claude-code');
+    const invalid = rows.find(row => row.message?.role === 'toolResult' && row.message.toolName === 'review_checklist' && row.message.isError);
+    assert.match(invalid?.message.content[0].text ?? '', /^\/limit: .*integer/u);
+    const read = rows.find(row => row.message?.role === 'toolResult' && row.message.toolName === 'source_read');
+    assert(read);
+    assert(rows.some(row => row.message?.role === 'assistant'
+      && row.message.content.some(block => block.type === 'toolCall' && block.id === read.message.toolCallId)));
+    const invocations = (await fs.readFile(f.capture, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(invocations.length, 1);
+    assert.equal(invocations[0].sessionId, runs[0].sessionId);
+  } finally { await handle.close(); }
+});
+
+test('MA private Stop rejects an altered Claude Code tool result', async t => {
+  const f = await fixture(t);
+  f.input.env.RC_TEST_CLI_MODE = 'truncate';
+  const handle = await privateStopFactory(f)({ ...f.input, reviewerRuntime: undefined });
+  try {
+    assert.equal(handle.collection.complete, false);
+    assert(handle.collection.failures.some(failure => failure.code === 'REVIEWER_RECEIPT_MISMATCH'));
+    assert(!handle.result.metricObjectJudgements.some(row => row.judgement === 'PASS'));
+    assert(!handle.sourceCitations.some(citation => citation.path === f.file));
+  } finally { await handle.close(); }
+});
+
+test('MA private Stop validates direct evidence sent as a JSON array string', async t => {
+  const f = await fixture(t);
+  f.input.env.RC_TEST_CLI_MODE = 'encoded-citations';
+  const handle = await privateStopFactory(f)({ ...f.input, reviewerRuntime: undefined });
+  try {
+    assert.equal(handle.result.metricObjectJudgements[0].judgement, 'PASS');
+    assert(handle.sourceCitations.some(citation => citation.path === f.file && citation.start === 1 && citation.end === 1));
+  } finally { await handle.close(); }
+});
+
+for (const mode of ['original-source-retry', 'original-source-unresolved']) test(`MA private Stop reports missing original dispositions (${mode})`, async t => {
+  const f = await fixture(t);
+  await fs.writeFile(path.join(f.root, 'sdd.md'), 'All rules in annex.md are mandatory.');
+  await fs.writeFile(path.join(f.root, 'annex.md'), 'The spec must document the required value.');
+  const { snapshot } = f.input.evidence;
+  snapshot.entries[0].message.content = 'Implement sdd.md.';
+  f.input.evidence.originalRequirements = await loadStopOriginalRequirements({ projectRoot: f.root, snapshot, referenceTier: true });
+  f.input.env.RC_TEST_CLI_MODE = mode;
+  const handle = await privateStopFactory(f)({ ...f.input, reviewerRuntime: undefined });
+  try {
+    const source = handle.result.sourceCoverage.sources.find(item => item.ref === 'sdd.md');
+    if (mode === 'original-source-retry') {
+      assert.equal(source.disposition, 'NO_APPLICABLE_REQUIREMENT');
+      assert.equal(handle.reviewCompleted, true);
+    } else {
+      assert.equal(source.disposition, 'SOURCE_PARTLY_EXTRACTED');
+      assert.equal(handle.collection.reasonCode, 'STOP_ORIGINAL_SCOPE_INCOMPLETE');
+    }
+  } finally { await handle.close(); }
 });
 
 test('CLI compact flow selects scope with its checklist and settles the last item without extra model round trips', async t => {

@@ -70,10 +70,12 @@ test('incremental decisions retain valid siblings, explicit pending and bounded 
   assert.equal(view.publishable,true);
   assert.equal(view.dispositions.find(x=>x.id==='1').decision,'pending');
   assert.equal(view.complete,false);
+  assert.equal(view.needsRepair,true);
   view=ledger.submit(candidates.slice(1).map(x=>row(x.id)));
   assert.equal(view.dispositions.filter(x=>x.decision==='select').length,6);
   assert.equal(view.dispositions.filter(x=>x.decision==='deferred').length,2);
   assert.equal(view.complete,false);
+  assert.equal(view.needsRepair,true);
   view=ledger.submit([row('6','covered',{coveredBy:'0'}),row('7','reject')]);
   assert.equal(view.complete,true);
   assert.equal(view.dispositions.find(x=>x.id==='0').decision,'select');
@@ -88,6 +90,8 @@ test('receipts reject conflicting duplicates and cover cycles without erasing pr
   view=ledger.submit([row('B','covered',{coveredBy:'A'}),row('C','defer')]);
   assert.equal(view.dispositions[1].decision,'covered');
   assert.equal(view.dispositions[2].decision,'deferred');
+  assert.equal(view.complete,false);
+  assert.equal(view.needsRepair,false);
   const cycle=createFrameSelectionLedger([scenario('X'),scenario('Y')]).submit([
     row('X','covered',{coveredBy:'Y'}),row('Y','covered',{coveredBy:'X'})]);
   assert.equal(cycle.publishable,false);

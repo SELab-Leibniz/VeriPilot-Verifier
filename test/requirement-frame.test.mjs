@@ -11,7 +11,7 @@ import { createOpenClawRuntime } from '../lib/openclaw/runtime.mjs';
 import { loadPublicToolArgumentsValidator } from '../lib/openclaw/compat-2026.7.1-2.mjs';
 import { registerTaskTools } from '../lib/openclaw/task-tools.mjs';
 import { toolText } from '../lib/review-task/source-tools.mjs';
-import { frameCheckFamilies, readStopFrame } from '../lib/runtime-v2/requirement-frame.mjs';
+import { frameCheckFamilies, readStopFrame, readStopRepairFrame, validateProposal } from '../lib/runtime-v2/requirement-frame.mjs';
 import { captureTaskStart, taskChanges } from '../lib/runtime-v2/task-changes.mjs';
 import { ensureTask } from '../lib/runtime-v2/task-store.mjs';
 import { atomicWriteJson, sha256 } from '../lib/runtime-v2/utils.mjs';
@@ -19,6 +19,27 @@ import { loadConfig } from '../lib/runtime-corrector.mjs';
 import { correctionFixtureRuntime } from './support/openclaw-project-scope.mjs';
 
 const pluginRoot = fileURLToPath(new URL('../', import.meta.url));
+test('a proposal can repair an unproved prohibition on changing a named implementation', async () => {
+  const evidence = [{ path: 'src/delivery.mjs', startLine: 1, endLine: 3 }];
+  const facts = { statement: 'The public caller delegates to delivery.onReply.', contractCell: 'owner_signature', evidence, confidence: 0.9 };
+  const originals = ['Keep the existing behavior in the standard configuration.'];
+  const evaluate = value => validateProposal(value, 1, async () => 3, originals);
+  const refusal = await evaluate({ guidance: [facts, {
+    ...facts, statement: 'Do NOT change delivery.onReply itself; only change its caller.',
+  }, {
+    ...facts, statement: 'delivery.onReply is shared. Do not silently add request checks to it; keep them in the caller.',
+  }], scenarios: [] });
+  assert.deepEqual(refusal.candidates.map(row => row.id), ['P1-G1']);
+  assert.equal(refusal.issues[0].pointer, '/guidance/1/statement');
+  assert.equal(refusal.issues[1].pointer, '/guidance/2/statement');
+  const accepted = await evaluate({ guidance: [facts], scenarios: [{
+    kind: 'preservation', given: 'The standard configuration is active.', when: 'Call delivery.onReply with a valid reply.',
+    then: 'The existing return value is preserved.', quote: originals[0], entryPoint: { path: evidence[0].path, symbol: 'delivery.onReply' },
+    contractCell: 'compatibility_scope', evidence, confidence: 0.9,
+  }] });
+  assert.equal(accepted.issues.length, 0);
+  assert.deepEqual(accepted.candidates.map(row => row.id), ['P1-G1', 'P1-S1']);
+});
 const userText = 'Preserve  empty\ninput behavior.';
 const digest = data => createHash('sha256').update(data).digest('hex');
 const git = (root, ...args) => execFileSync('git', ['-C', root, ...args], {
@@ -242,6 +263,52 @@ test('the Gateway Agent limit bounds concurrent proposers without reducing the p
   assert.equal(frame.guidance.length, 3);
 });
 
+test('code proposers acquire their slots before document checks start', { timeout: 15000 }, async t => {
+  const proposalBlocked = deferred(), allowDelayedProposal = deferred(), threeProposals = deferred(), checkStarted = deferred();
+  const release = Array.from({ length: 3 }, deferred);
+  let started = 0, checkDirectories = 0;
+  const f = await fixture(t, {
+    proposers: 3, checks: true, timeoutMs: 14000, pluginConfig: { agentConcurrency: 3 },
+    files: { 'AGENTS.md': 'Always run the tests before finishing.\n' },
+    async propose({ ordinal }) {
+      if (++started === 3) threeProposals.resolve();
+      await release[ordinal - 1].promise;
+      return ordinaryProposal();
+    },
+    check() {
+      checkStarted.resolve();
+      return { checks: [] };
+    },
+  });
+  const mkdir = fs.mkdir;
+  t.mock.method(fs, 'mkdir', async (directory, ...args) => {
+    const name = path.basename(directory);
+    if (path.basename(path.dirname(directory)).startsWith('rc-frame-')) {
+      if (name === 'proposal-2') {
+        proposalBlocked.resolve();
+        await allowDelayedProposal.promise;
+      }
+      if (name.startsWith('check-')) checkDirectories++;
+    }
+    return mkdir(directory, ...args);
+  });
+  try {
+    await f.prompt();
+    await proposalBlocked.promise;
+    assert.equal(checkDirectories, 0);
+    allowDelayedProposal.resolve();
+    await threeProposals.promise;
+    assert.deepEqual(f.calls.map(call => call.kind), ['proposal', 'proposal', 'proposal']);
+    release[0].resolve();
+    await checkStarted.promise;
+    assert.equal(f.calls[3].kind, 'check');
+  } finally {
+    allowDelayedProposal.resolve();
+    for (const proposal of release) proposal.resolve();
+  }
+  assert.equal((await f.frame()).proposalReview.completed, 5);
+});
+
 test('2. drops unsupported ranges, quotes, fields and guidance over 4000 characters before selection', async t => {
   const f = await fixture(t, { propose: () => ({
     guidance: [
@@ -277,6 +344,32 @@ test('3. incomplete selection is repaired and explicitly selected low confidence
   assert.equal(frame.selectionCoverage.complete, true);
   assert.equal(frame.selectionCoverage.dispositions.length, 4);
   assert(frame.selectionCoverage.dispositions.filter(x => x.decision === 'select').every(x => x.frameId));
+});
+
+test('the proposer can repair invalid items in the same session before selection', async t => {
+  let first;
+  const f = await fixture(t, { async propose({ call }) {
+    const { when, ...missingOperation } = scenario('retained scenario');
+    const fixed = { ...missingOperation, when };
+    const siblings = Array.from({ length: 6 }, (_, index) => scenario('alternative setup ' + index));
+    first = JSON.parse(toolText(await call('submit_frame_proposal', {
+      guidance: [guidance('preserve the caller default')], scenarios: [missingOperation, ...siblings],
+    })));
+    return { guidance: [guidance('preserve the caller default')], scenarios: [fixed, ...siblings.slice(0, 5)] };
+  } });
+  await f.prompt();
+  const frame = await f.frame();
+  assert.equal(first.accepted, false);
+  assert(first.issues.some(issue => issue.pointer === '/scenarios'));
+  assert(first.issues.some(issue => issue.pointer === '/scenarios/0/when'));
+  assert(first.kept.includes('P1-G1'));
+  assert.equal(frame.proposalReview.completed, 1);
+  assert.equal(frame.status, 'ready');
+  assert.equal(frame.scenarios.length, 6);
+  assert(frame.scenarios.some(item => item.given === 'retained scenario' && item.when === 'called'));
+  const receipts = (await fs.readFile(path.join(f.dir, 'proposal-receipts.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    .filter(receipt => receipt.proposal.endsWith('-proposal-1.json'));
+  assert.deepEqual(receipts.map(receipt => [receipt.attempt, receipt.accepted]), [[1, false], [2, true]]);
 });
 
 test('4. no Git HEAD records NO_GIT_HEAD without model calls', async t => {
@@ -384,6 +477,81 @@ test('8. new native user turns reuse a ready frame for the task-start HEAD', asy
   await f.prompt('A new real user turn.');
   assert.deepEqual(await f.frame(), first);
   assert.equal(f.calls.length, 3);
+});
+
+test('Stop retains a task-bound frame when the current change scan is unavailable', async t => {
+  const f = await fixture(t, { nativeHooks: true });
+  const task = await ensureTask({ projectRoot: f.projectRoot, sessionId: f.sessionId });
+  const project = { projectRoot: f.projectRoot, taskId: task.taskId };
+  assert.equal(await captureTaskStart(project), true);
+  await f.prompt();
+  const frame = await f.frame();
+  assert.equal(frame.status, 'ready');
+  assert.equal(frame.taskId, task.taskId);
+  const changes = await taskChanges({ ...project, deadlineAt: 0 });
+  assert.equal(changes, null);
+  const request = { ...project, sessionId: f.sessionId, startHead: changes?.startHead, review: true };
+  assert.deepEqual((await readStopFrame(request)).basis.guidance, frame.guidance);
+  assert.deepEqual(await readStopFrame({ ...request, taskId: 'no-start-profile' }), { reason: 'START_HEAD_UNAVAILABLE' });
+
+  const file = path.join(f.dir, 'frame.json');
+  await fs.writeFile(file, JSON.stringify({ ...frame, taskId: 'another-task' }));
+  assert.deepEqual(await readStopFrame(request), { reason: 'FRAME_SCOPE_MISMATCH' });
+  await fs.writeFile(file, JSON.stringify({ ...frame, startHead: '0'.repeat(40) }));
+  assert.deepEqual(await readStopFrame(request), { reason: 'START_HEAD_MISMATCH' });
+});
+
+test('Stop and repair retain original entries from an earlier delivered brief of the same task', { timeout: 25000 }, async t => {
+  const current = { path: 'app.js', symbol: 'current' };
+  const original = { path: 'legacy.ts', symbol: 'Legacy.accepts' };
+  const named = { path: 'legacy.ts', symbol: 'Legacy.lookup' };
+  const testSource = "import { Legacy } from '../legacy';\nit('original lookup', () => {\n  const result = Legacy.lookup();\n  expect(result).assertEqual(1);\n});\n";
+  const evidence = file => [{ path: file, startLine: 1, endLine: 1 }];
+  const check = entryPoint => ({ ...scenario('an original input'), entryPoint, evidence: evidence(entryPoint.path),
+    contractCell: 'compatibility_scope' });
+  const sameEntryWithDifferentInput = { ...check(current), given: 'an empty original input' };
+  let secondTurn = false;
+  const f = await fixture(t, { blocking: true, nativeHooks: true,
+    files: { 'app.js': 'export function current() { return true }\n',
+      'legacy.ts': 'export class Legacy {\n  static accepts() { return true }\n  static lookup() { return 1 }\n}\n',
+      'test/legacy.test.ts': testSource },
+    propose: () => secondTurn ? { guidance: [], scenarios: [sameEntryWithDifferentInput] } : {
+      guidance: [guidance('Legacy.lookup owns the original lookup', .9, [{ path: 'legacy.ts', startLine: 3, endLine: 3 }])],
+      scenarios: [check(original), check(current)],
+    },
+  });
+  const project = { projectRoot: f.projectRoot, sessionId: f.sessionId };
+  const task = await ensureTask(project);
+  assert.equal(await captureTaskStart({ ...project, taskId: task.taskId }), true);
+  const first = await f.firstRequest();
+  assert.match(first.text, /Legacy\.accepts/u);
+  assert.match(first.text, /Legacy\.lookup/u);
+  secondTurn = true;
+  const second = await f.firstRequest('Now apply the correction.');
+  assert.doesNotMatch(second.text, /Legacy/u);
+  const [delivered] = await f.deliveries();
+  assert.equal(delivered.taskId, task.taskId);
+  assert.deepEqual(delivered.originalEntries.map(item => item.entryPoint), [original, current, named]);
+  const foreignEntries = [{ ...delivered.originalEntries[0], entryPoint: { ...original, symbol: 'Other.entry' } }];
+  await fs.appendFile(path.join(f.dir, 'deliveries.jsonl'), [
+    delivered,
+    { ...delivered, taskId: 'different-task', originalEntries: foreignEntries },
+    { ...delivered, startHead: '0'.repeat(40), originalEntries: foreignEntries },
+    { runId: 'legacy-format', startHead: delivered.startHead, text: delivered.text },
+  ].map(row => JSON.stringify(row) + '\n').join('') + '{');
+
+  const stop = await readStopFrame({ ...project, taskId: task.taskId, startHead: first.frame.startHead, review: true });
+  assert.equal(stop.preparation.carriedEntries, 3);
+  assert.deepEqual(stop.basis.scenarios.map(item => [item.id, item.entryPoint]), [
+    ['S1', current], ['S2', original], ['S3', current], ['E1', named],
+  ]);
+  assert.deepEqual(stop.basis.scenarios.filter(item => item.entryPoint.symbol === current.symbol).map(item => item.given),
+    [sameEntryWithDifferentInput.given, check(current).given]);
+  const frozen = stop.basis.originalContext.sources.find(source => source.path === 'test/legacy.test.ts');
+  assert.equal(await fs.readFile(frozen.sourceFile, 'utf8'), testSource);
+  const repair = await readStopRepairFrame({ ...project, task });
+  assert.deepEqual([...repair.scenarios, ...repair.entryChecks].map(item => [item.id, item.entryPoint]),
+    stop.basis.scenarios.map(item => [item.id, item.entryPoint]));
 });
 
 test('9. disabled never creates the requirement-frame directory', async t => {
@@ -778,7 +946,8 @@ test('check proposers scan project documents per enabled family and store task-s
   });
   await f.prompt();
   const frame = await f.frame();
-  assert.equal(frame.status, 'ready', JSON.stringify(f.warnings));
+  assert.equal(frame.status, 'partial', JSON.stringify(f.warnings));
+  assert.equal(frame.proposalReview.completed, 1, 'unrepaired invalid checks are not completed submissions');
   assert.deepEqual(f.calls.map(call => call.kind).sort(), ['check', 'check', 'proposal', 'proposal', 'selection']);
   assert(f.calls.find(call => call.kind === 'selection').names.includes('source_read'));
   const documents = prompts.projectRules.split('Project documents in the snapshot (instruction files first):\n')[1].split('\n\n')[0];
@@ -804,7 +973,7 @@ test('check proposers scan project documents per enabled family and store task-s
     [check.id, path.join(f.dir, 'sources', check.source.sha256)]));
 
   const brief = deliveredBrief(await f.toolResult('rules-brief'));
-  assert(brief.includes('Project rules to follow before finishing (the Stop review checks them against the document text):\n'
+  assert(brief.includes('Check project rules before editing and follow the timing specified in each rule:\n'
     + '- Tests must pass before finishing. (source: AGENTS.md:4-4)'));
   assert(brief.includes('- API handlers must validate input. (only when: when an API handler changes) (source: docs/api.md:1-1)'));
 });
@@ -1022,7 +1191,7 @@ test('an unavailable counterexample session permits a reviewed partial brief and
   assert.equal(attempts, 1);
 });
 
-test('over-quota supported scenarios publish a partial brief with explicit internal deferral', async t => {
+test('over-quota supported scenarios stay available to Stop without expanding the brief', async t => {
   const evidence = [{ path: 'billing.ts', startLine: 1, endLine: 2 }];
   const primary = { ...scenario('a priced value', .99, 'charge rule'), kind: 'requirement',
     entryPoint: { path: 'billing.ts', symbol: 'Quote.price' }, evidence, contractCell: 'values_defaults' };
@@ -1044,14 +1213,19 @@ test('over-quota supported scenarios publish a partial brief with explicit inter
   assert.match(brief,/may still contain omissions/u);
   assert.doesNotMatch(brief,/Publication quota|pending|deferred/u);
   const stop = await readStopFrame({projectRoot:f.projectRoot,sessionId:f.sessionId,startHead:frame.startHead,review:true});
-  assert.equal(stop.basis.scenarios.length,6);
+  assert.equal(frame.scenarios.length,6);
+  assert.equal(stop.basis.scenarios.length,8);
+  const deferred = stop.basis.scenarios.filter(item => item.reviewOrigin === 'DEFERRED_SOURCE_SCENARIO');
+  assert.deepEqual(deferred.map(item => [item.kind,item.entryPoint.symbol]),
+    [['preservation','Quote.price'],['requirement','Ledger.post']]);
+  assert(!brief.includes('Ledger.post'));
 });
 
 test('a selector timeout preserves accepted receipts and emits only a generic omission reminder once', async t => {
-  const f=await fixture(t,{timeoutMs:2500,locale:'zh',propose:()=>({guidance:[guidance('Use the owner'),guidance('Not yet reviewed')],scenarios:[]}),
+  const f=await fixture(t,{locale:'zh',propose:()=>({guidance:[guidance('Use the owner'),guidance('Not yet reviewed')],scenarios:[]}),
     select:async(items,params,call)=>{
       await call('submit_frame_selection',{reviews:[review(items[0])],finish:false});
-      await delay(10000,undefined,{signal:params.abortSignal}).catch(async error=>{
+      await delay(20000,undefined,{signal:params.abortSignal}).catch(async error=>{
         await assert.rejects(call('submit_frame_selection',{reviews:[review(items[1])],finish:true}));
         throw error;
       });
@@ -1071,7 +1245,7 @@ test('a stalled proposal sibling leaves time to review completed work and reject
   let release, lateParams;
   const pending = new Promise(resolve => { release = resolve; });
   t.after(() => release());
-  const f = await fixture(t, { timeoutMs: 3000, proposers: 2,
+  const f = await fixture(t, { proposers: 2,
     propose: async ({ ordinal, params }) => {
       if (ordinal === 1) return ordinaryProposal();
       lateParams = params;
@@ -1105,7 +1279,8 @@ test('a submitted proposal survives a stalled native session after its tool ackn
   let release;
   const pending = new Promise(resolve => { release = resolve; });
   t.after(() => release());
-  const f = await fixture(t, { timeoutMs: 3000,
+  // The fixture waits for the proposal cutoff before starting its counterexample review.
+  const f = await fixture(t, { timeoutMs: 20000,
     afterSubmission: async ({ kind, params }) => {
       if (kind === 'proposal' && path.basename(params.cwd) === 'proposal-1') await pending;
     } });
@@ -1120,9 +1295,9 @@ test('a submitted proposal survives a stalled native session after its tool ackn
 
 test('a stalled counterexample phase cannot consume the time reserved for reviewed selection', async t => {
   let challengeSignal;
-  const f = await fixture(t, { timeoutMs: 3000, challenge: async ({ params }) => {
+  const f = await fixture(t, { challenge: async ({ params }) => {
     challengeSignal = params.abortSignal;
-    await delay(10000, undefined, { signal: params.abortSignal });
+    await delay(20000, undefined, { signal: params.abortSignal });
   } });
   await f.prompt();
   const frame = await f.frame();

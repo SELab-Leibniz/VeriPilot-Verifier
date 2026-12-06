@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { buildSemanticGraph } from '../lib/semantic-graph.mjs';
-import { scanSemanticSource } from '../lib/semantic-graph-syntax.mjs';
+import { locateCallableMemberAssignments, scanSemanticSource } from '../lib/semantic-graph-syntax.mjs';
 import { bindTaskTools, registerTaskTools } from '../lib/openclaw/task-tools.mjs';
 
 test('context exposes ambient state writers and sibling readers without promoting locals or constants', async t => {
@@ -420,4 +420,21 @@ test('traces exact string contract values to consumer branches and ignores comme
   const removed = await current.removedLiteralUses([{ path: 'api.ts', hunks: [[1, 2]] }], base);
   assert.deepEqual(removed.map(hint => [hint.definition.symbol, hint.removed.value, hint.cases.map(hit => [hit.path, hit.line])]),
     [['DispatchStatus', 'queued', [['ui.ts', 5]]]]);
+});
+test('qualified callable assignments bind exact source lines outside comments and nested scopes', () => {
+  const source=[
+    '// packetPort.onMessage = (message: Packet): void => {}',
+    'const prose = "packetPort.onMessage = (message) => {}";',
+    'other.packetPort.onMessage = (message) => {};',
+    'function shadow() { packetPort.onMessage = (message) => {}; }',
+    'packetPort.onMessage = (message: Packet): void => { forward(message); };',
+    'packetPort.onReady = async function ready() {};',
+    'packetPort.onClose = fromElsewhere;',
+  ].join('\n');
+  assert.deepEqual(locateCallableMemberAssignments(source, 'packetPort.onMessage'), [5]);
+  assert.deepEqual(locateCallableMemberAssignments(source, 'packetPort.onReady'), [6]);
+  assert.deepEqual(locateCallableMemberAssignments(source, 'packetPort.onClose'), []);
+  assert.deepEqual(locateCallableMemberAssignments(source, 'onMessage'), []);
+  assert.deepEqual(locateCallableMemberAssignments(source+'\npacketPort.onMessage = message => forward(message);',
+    'packetPort.onMessage'), [5, 8]);
 });

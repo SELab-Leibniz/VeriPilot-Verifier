@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { collectReviewItems } from "../lib/runtime-v2/review-collector.mjs";
 import { STOP_REVIEW_SCHEMA, startRoleReviewer } from "../lib/runtime-v2/reviewer.mjs";
 import { calculateMetricReport } from "../lib/runtime-v2/metrics.mjs";
-import { validateReviewJudgement, validateReviewFinding, reviewProofOwners } from "../lib/runtime-v2/review-result-validation.mjs";
+import { validateReviewJudgement, validateReviewFinding, reviewProofOwners, reviewProofScope, requiresExecutionResult } from "../lib/runtime-v2/review-result-validation.mjs";
 import { sha256 } from "../lib/runtime-v2/utils.mjs";
 import { createOpenClawReviewerFactory } from "./helpers/legacy-openclaw-reviewer.mjs";
 import { observeInternalTool } from "../lib/openclaw/internal-context.mjs";
@@ -92,6 +92,22 @@ test("conditional exclusions and explicit document-only journeys retain their su
   assert.equal(validateReviewJudgement({ row: passed, object: documentJourney, citations: [{ readProof: proof("ARTIFACT") }] }), passed);
   assert.throws(() => validateReviewJudgement({ row: passed, object: { ...documentJourney, verificationTarget: "IMPLEMENTATION" },
     citations: [{ readProof: proof("ARTIFACT") }] }), { code: "REVIEW_ITEM_EVIDENCE_UNAVAILABLE" });
+});
+
+test("implementation acceptance uses delivery evidence while process acceptance still requires execution", () => {
+  const object = { ...row('delivery', 'M13', 'IMPLEMENTATION'), description: 'Implement the change tasks and mark them complete.' };
+  const assessed = { objectId: object.objectId, judgement: 'PASS' };
+  const source = { readProof: proof('SOURCE') };
+  assert.equal(reviewProofScope(object), 'SOURCE_IMPLEMENTATION');
+  assert.equal(requiresExecutionResult(object), false);
+  assert.equal(validateReviewJudgement({ row: assessed, object, citations: [source] }), assessed);
+
+  const execution = row('verification', 'M13', 'PROCESS');
+  const checked = { ...assessed, objectId: execution.objectId };
+  assert.equal(reviewProofScope(execution), 'EXECUTION_CLOSURE');
+  assert.equal(requiresExecutionResult(execution), true);
+  assert.throws(() => validateReviewJudgement({ row: checked, object: execution, citations: [source] }),
+    { code: 'REVIEW_ITEM_EVIDENCE_UNAVAILABLE' });
 });
 
 test("a claim finding needs one supported projection per claim, not every metric's proof kind", () => {

@@ -15,11 +15,12 @@ export const regressionCheckOverride = { stopCorrection: { regressionCheck: { en
   command: ['${node}', '${harnessRoot}/scripts/bench/arkts-regression-check.mjs', '--project=${projectRoot}', '--tool-root=${toolRoot}', '--java-home=${javaHome}'],
   cwd: '.', timeoutMs: 900000 } } };
 const usage = `node scripts/bench/arkts-regression-check.mjs --project=<business workspace> --tool-root=<command-line-tools> [--java-home=<jdk>]
-  [--baseline=<baseline-local-tests.json>] [--original-tests] [--timeout-ms=840000] [--max-names=20]
+  [--baseline=<baseline-local-tests.json>] [--original-tests] [--prepared-dependencies] [--timeout-ms=840000] [--max-names=20]
   [--contract-probe=<public-contract-case.ets>] [--isolate-test=<exact public test ID>]
 Prints one "RC_REGRESSION_CHECK PASS|FAIL|INCOMPLETE ..." line and failing test names; exit 0 / 1 / 2.
 With --baseline, PASS means no regressions and no new failures; pre-existing failures are listed, not counted.
 With --original-tests, run the task-start public tests on an isolated copy of the current implementation.
+With --prepared-dependencies, copy the workspace's already qualified public dependencies into that isolated tree.
 An optional contract probe runs its public case alone in a fresh native process; a supplied baseline must bind the same probe SHA256.
 
 Override for scripts/run-original-basis-release.mjs, run-release-e2e.mjs or run-arkts-rc-case.mjs (--rc-config-overrides=<file>).
@@ -60,7 +61,8 @@ export function collateralSuiteReceipt(exclusion, baseline, current) {
     failures:survivors.filter(id=>current.statuses[id]&&current.statuses[id]!=='PASS'),
     probes:Object.fromEntries(exclusion.probes.map(id=>[id,current.statuses[id]??'UNAVAILABLE']))};
 }
-export async function runRegressionCheck({ project, toolRoot, javaHome, baseline, originalTests = false, contractProbe, isolateTest, excludeCases, timeoutMs = 840000, maxNames = 20, signal }) {
+export async function runRegressionCheck({ project, toolRoot, javaHome, baseline, originalTests = false, preparedDependencies = false,
+  contractProbe, isolateTest, excludeCases, timeoutMs = 840000, maxNames = 20, signal }) {
   const testFilter = isolateTest === undefined ? null : regressionCaseScope(isolateTest);
   const baselineEvidence = baseline ? JSON.parse(await fs.readFile(baseline, 'utf8')) : null;
   const exclusion=excludeCases?JSON.parse(await fs.readFile(excludeCases,'utf8')):null;
@@ -76,7 +78,9 @@ export async function runRegressionCheck({ project, toolRoot, javaHome, baseline
     && probe?.sha256 !== baselineEvidence.contractProbe?.sha256) throw new Error('Contract probe baseline hash mismatch.');
   if (probe && baselineEvidence && (!baselineEvidence.completeRuntime || !/^[a-f0-9]{40}$/u.test(baselineEvidence.baseCommit ?? '')))
     throw new Error('Contract probe requires a completed original baseline with its exact commit.');
-  const root = await prepareRegressionWorkspace(path.resolve(project), { originalTestCommit: originalTests ? baselineEvidence.baseCommit : undefined, signal });
+  const root = await prepareRegressionWorkspace(path.resolve(project), {
+    originalTestCommit: originalTests ? baselineEvidence.baseCommit : undefined, preparedDependencies, signal,
+  });
   if(exclusion)await installRegressionCaseExclusions(root,exclusion.exclusions);
   if (probe) await installRegressionContractProbe(root, probeBytes);
   if (testFilter) await installRegressionCaseFilter(root, testFilter);
@@ -89,13 +93,13 @@ export async function runRegressionCheck({ project, toolRoot, javaHome, baseline
     fileURLToPath(new URL('./run-arkts-toolchain.ps1', import.meta.url)), '-Project', root, '-ToolRoot', path.resolve(toolRoot),
     '-Phase', phase, '-JavaHome', java.javaHome], { cwd: root, timeoutMs: Math.max(1, timeoutMs - (Date.now() - started)),
     signal, onOutput(value) { output += value; } });
-  const installed = await run('install');
-  const execution = installed.exitCode === 0 && !installed.interrupted ? await run('test') : installed;
+  const installed = preparedDependencies ? null : await run('install');
+  const execution = !installed || installed.exitCode === 0 && !installed.interrupted ? await run('test') : installed;
   const stat = await fs.stat(coverage).catch(() => null), freshReport = Boolean(stat && stat.mtimeMs >= started - 2000);
   const current = localTestEvidence(freshReport ? await fs.readFile(coverage, 'utf8') : '', execution, { freshReport, compileOutput: output });
   const verdict = regressionVerdict(current, baselineEvidence, maxNames);
-  const inventory = { complete: current.completeRuntime, failures: current.failures.map(({ id }) => ({ id,
-    title: id.replace(/^[^:]+::[^:]+::/u, '') })) };
+  const inventory = { complete: current.completeRuntime, failures: current.failures.map(({ id, observedFailureLocations }) => ({ id,
+    title: id.replace(/^[^:]+::[^:]+::/u, ''), ...(observedFailureLocations?.length ? { observedFailureLocations } : {}) })) };
   if (isolateTest === undefined) verdict.names.push('RC_REGRESSION_INVENTORY ' + JSON.stringify(inventory));
   const observed = Object.keys(current.statuses);
   const collateral=exclusion?collateralSuiteReceipt(exclusion,baselineEvidence,current):null;
@@ -114,12 +118,14 @@ export async function runRegressionCheck({ project, toolRoot, javaHome, baseline
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const { values: args } = parseArgs({ options: Object.fromEntries([...['project', 'tool-root', 'java-home', 'baseline', 'timeout-ms', 'max-names']
-    .concat('contract-probe', 'isolate-test', 'exclude-cases').map(name => [name, { type: 'string' }]), ['help', { type: 'boolean' }], ['original-tests', { type: 'boolean' }]]) });
+    .concat('contract-probe', 'isolate-test', 'exclude-cases').map(name => [name, { type: 'string' }]), ['help', { type: 'boolean' }],
+    ['original-tests', { type: 'boolean' }], ['prepared-dependencies', { type: 'boolean' }]]) });
   if (args.help || !args.project || !args['tool-root']) { console.log(usage); process.exit(args.help ? 0 : 2); }
   const controller = new AbortController();
   for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => controller.abort());
   const result = await runRegressionCheck({ project: args.project, toolRoot: args['tool-root'], javaHome: args['java-home'], baseline: args.baseline,
     originalTests: args['original-tests'],
+    preparedDependencies: args['prepared-dependencies'],
     contractProbe: args['contract-probe'],
     isolateTest: args['isolate-test'],
     excludeCases: args['exclude-cases'],

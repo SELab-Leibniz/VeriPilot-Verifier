@@ -43,6 +43,22 @@ test('public local evidence includes exact native assertion messages and report 
   assert.equal(exposed.messages[0].text, 'Error in broken, expect bluetooth_dispatch_failed equals unsupported_policy');
 });
 
+test('a native assertion stack is linked to the matching failure in the fresh test report', () => {
+  const diagnostic = 'Error in broken, expect true, actualValue is false';
+  const raw = lines('broken', 'fail') + lines('other', 'fail') + 'OHOS_REPORT_STATUS: stream=' + diagnostic + '\n[Hypium][end] run suites end';
+  const compileOutput = [
+    'Finished :entry:default@UnitTestArkTS',
+    '> hvigor \x1b[91mERROR: ' + diagnostic + '\x1b[39m',
+    '> hvigor \x1b[91mERROR:     at anonymous (entry\\src\\test\\example.test.ets:19:24)\x1b[39m',
+    '> hvigor ERROR:     at anonymous (../other.test.ets:31:5)',
+    '> hvigor ERROR: Error in other, a different failure',
+    '> hvigor ERROR:     at anonymous (entry/src/test/example.test.ets:28:11)',
+  ].join('\n');
+  const current = localTestEvidence(raw, { outputComplete: true, interrupted: false }, { freshReport: true, compileOutput });
+  assert.deepEqual(current.failures[0].observedFailureLocations, [{ path: 'entry/src/test/example.test.ets', line: 19 }]);
+  assert.equal(current.failures[1].observedFailureLocations, undefined);
+});
+
 test('stale native report text is never exposed as a new failure diagnostic', () => {
   const raw = 'OHOS_REPORT_STATUS: stream=Error in old, stale assertion\n';
   const current = localTestEvidence(raw, { outputComplete: true, interrupted: false },

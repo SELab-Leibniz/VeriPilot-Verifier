@@ -1211,6 +1211,24 @@ const frameFinishArgs = frameDispositions => ({
   ...(frameDispositions === undefined ? {} : { frameDispositions }),
 });
 
+test('a finished intermediate stage leaves the task-entry frame for final review', async t => {
+  const f = await fixture(t);
+  f.input.request.workflowStages = ['proposal'];
+  f.input.request.workflowArtifacts = [{ name: 'proposal', stage: 'proposal', metrics: [] }];
+  f.input.request.requirementFrame = { basis: frameBasis };
+  const handle = await f.run(async ({ readAll, submit }) => {
+    await readAll();
+    const scope = await submit('review_scope', { stopClassification: 'STAGE_COMPLETE', stage: 'proposal',
+      summary: 'Only the proposal stage finished.' });
+    assert.equal(scope.items, 0);
+    const result = await submit('finish_stop_review', { summary: 'The stage has no assigned checklist items.' });
+    assert.equal(result.complete, true);
+  });
+  assert.equal(handle.reviewCompleted, true);
+  assert.equal(handle.result.frameCoverage, undefined);
+  await handle.close();
+});
+
 test('production Stop writes large semantic navigation as readable JSON before starting its reviewer', async t => {
   const f = await frameStopCase(t, { basis: { guidance: [], scenarios: [] } });
   const functions = Array.from({ length: 6 }, (_, index) => {
@@ -1304,7 +1322,7 @@ test('exempting a bound shared substitute needs read proof at that fixture or ca
   });
 });
 
-async function startFrameScan({ task, read, call }, { requireFrame = false } = {}) {
+async function startFrameScan({ task, read, call }, { requireFrame = false, expectedFrame = frameBasis } = {}) {
   const submit = (name, args) => submitFrameTool(call, name, args);
   let original;
   const frameFiles = task.basisFiles.filter(file => path.basename(file).startsWith('requirement-frame-'));
@@ -1314,7 +1332,7 @@ async function startFrameScan({ task, read, call }, { requireFrame = false } = {
   }
   if (requireFrame) {
     assert.equal(frameFiles.length, 1);
-    assert.deepEqual(JSON.parse(await fs.readFile(frameFiles[0], 'utf8')), frameBasis);
+    assert.deepEqual(JSON.parse(await fs.readFile(frameFiles[0], 'utf8')), expectedFrame);
     await assert.rejects(submit('review_scope', { stopClassification: 'TASK_COMPLETE',
       completionClaim: true, summary: 'Review the completed work.' }), { code: 'TASK_BASIS_UNREAD' });
   }
@@ -1412,6 +1430,109 @@ test('7.4.3–4: absent frames preserve the original basis, instructions and fin
   assert.deepEqual(stop.review.frameCoverage, { status: 'used', reason: null, total: 4, checked: 0, deviation: 0, unverified: 4, items: stop.review.frameCoverage.items });
   assert.deepEqual(stop.review.frameCoverage.items.map(item => item.id), ['G1','S1','S2','S3']);
   assert.equal(stop.review.unverifiedItems.length, 4);
+});
+
+test('frame Stop must read the named current declaration and cite original authority for an exemption', async t => {
+  const scenario = { ...frameBasis.scenarios[0], entryPoint: { path: 'app.mjs', symbol: 'transform' },
+    contractCell: 'branch_matrix', evidence: [{ path: 'app.mjs', startLine: 1, endLine: 1 }] };
+  const f = await frameStopCase(t, { basis: { guidance: [], scenarios: [scenario] } });
+  const alternative = path.join(f.projectRoot, 'alternative.mjs');
+  await fs.writeFile(alternative, 'export const differentTransform = input => input + 1;\n');
+  const { stop, handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools, { requireFrame: true, expectedFrame: { guidance: [], scenarios: [scenario] } });
+    const tool = tools.worker.tools.find(item => item.name === 'finish_stop_review');
+    const schema = tool.parameters.properties.frameDispositions.anyOf[0].items.properties.contractAssessment;
+    assert.deepEqual(Object.keys(schema.properties).sort(), ['applicability', 'comparison', 'trace']);
+    assert.deepEqual(schema.required, ['applicability', 'trace']);
+    const actual = { id: scenario.id, disposition: 'CHECKED', reason: 'The current original entry returns input plus one.',
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'The numeric input reaches the return expression directly.' } };
+    const wrong = await tools.read(alternative);
+    await assert.rejects(finish([{ ...actual, citeIds: [wrong] }]),
+      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /exact current entry path/ });
+    const right = await tools.read(f.source);
+    await assert.rejects(finish([{ ...actual, citeIds: [right],
+      contractAssessment: { ...actual.contractAssessment, given: 'A different input from the original.' } }]),
+    { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /different given.*submit only applicability and trace/u });
+    assert.equal((await finish([{ ...actual, citeIds: [right] }])).complete, true);
+  });
+  assert.equal(stop.status, 'NO_DEVIATION_FOUND');
+  assert.equal(handle.result.frameCoverage.items[0].evidence[0].path, f.source);
+  assert.equal(handle.result.frameCoverage.items[0].contractAssessment.given, scenario.given);
+  assert(handle.sourceCitations.some(item => item.usedBy?.includes('frame:S1') && item.path === f.source));
+});
+
+test('a delivered substitute case requires its frozen setup and original invocation in Stop', async t => {
+  const entry = { path: 'app.mjs', symbol: 'transform' };
+  const originalText = 'it("preserves the caller", () => {\n  Provider.read = () => 1;\n  assert.equal(transform(1), 2);\n});\n';
+  const testCase = { path: 'test/app.test.mjs', sha256: sha256(originalText), title: 'preserves the caller',
+    start: 1, end: 4, setupLine: 2, callLine: 3, entry, dependency: 'Provider.read' };
+  const scenarios = [{ ...frameBasis.scenarios[0], entryPoint: entry }];
+  const f = await frameStopCase(t, { basis: { guidance: [], scenarios,
+    originalContext: { sources: [{ path: testCase.path, sha256: testCase.sha256 }], dependencySetupCases: [testCase] } },
+  checkSources: { [testCase.sha256]: originalText } });
+  const changedTest = path.join(f.projectRoot, 'modified.test.mjs');
+  await fs.writeFile(changedTest, originalText.replace('Provider.read = () => 1;', 'NewProvider.read = () => 1;'));
+  const { stop, handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const current = await tools.read(f.source), rewritten = await tools.read(changedTest);
+    const stored = path.join(f.projectRoot, '.runtime-correction/requirement-frame', sha256(f.sessionId).slice(0, 24), 'sources', testCase.sha256);
+    const expected = { disposition: 'CHECKED', reason: 'The entry keeps the operation result and original setup.',
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'The original numeric input reaches the return directly with its provider.' } };
+    const first = { ...expected, id: 'S1', citeIds: [current] };
+    const substitute = { ...expected, id: 'E1' };
+    await assert.rejects(finish([first]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /E1/ });
+    await assert.rejects(finish([first, { ...substitute, citeIds: [current, rewritten] }]),
+      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /frozen test setup and call/ });
+    const frozen = await tools.read(stored);
+    assert.equal((await finish([first, { ...substitute, citeIds: [current, frozen] }])).complete, true);
+  });
+  assert.equal(stop.status, 'NO_DEVIATION_FOUND');
+  const checked = handle.result.frameCoverage.items.find(item => item.id === 'E1');
+  assert.equal(checked.disposition, 'CHECKED');
+  assert.equal(checked.originalTest.dependency, testCase.dependency);
+  assert(checked.evidence.some(ref => ref.sha256 === testCase.sha256 && ref.start <= testCase.setupLine && ref.end >= testCase.callLine));
+});
+
+test('an existing decision cannot pass a requested change with equal outcomes', async t => {
+  const entryPoint = { path: 'app.mjs', symbol: 'transform' };
+  const preserved = frameBasis.scenarios[0];
+  const scenario = { ...preserved, entryPoint, id: 'E1', reviewOrigin: 'ORIGINAL_DIRECT_CALL',
+    compareRequestedOutcome: true };
+  const f = await frameStopCase(t, { basis: { guidance: [], scenarios: [preserved], namedEntryChecks: [scenario] } });
+  await fs.writeFile(f.source, "export function transform(input, active = false) { return active ? input + 2 : input + 1 }\n");
+  const { stop, handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const current = await tools.read(f.source);
+    const submission = { id: scenario.id, disposition: 'CHECKED', reason: 'Compared the branch at the original entry.', citeIds: [current] };
+    const trace = { applicability: 'APPLICABLE', trace: 'Calls transform directly under both settings.' };
+    const check = comparison => finish([{ id: preserved.id, disposition: 'CHECKED', reason: 'The default result is unchanged.' },
+      { ...submission, contractAssessment: { ...trace, comparison } }]);
+    await assert.rejects(check({ input: '1', defaultOutcome: 2, requestedOutcome: 2 }),
+      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /Both outcomes at this entry are the same/u });
+    assert.equal((await check({ input: '1', defaultOutcome: 2, requestedOutcome: 3 })).complete, true);
+  });
+  assert.equal(stop.status, 'NO_DEVIATION_FOUND');
+  assert.deepEqual(handle.result.frameCoverage.items.find(item => item.id === scenario.id).contractAssessment.comparison, {
+    input: '1', defaultOutcome: 2, requestedOutcome: 3,
+  });
+});
+
+test('a generated plan never certifies that the original entry scenario is out of scope', async t => {
+  const scenario = { ...frameBasis.scenarios[0], entryPoint: { path: 'app.mjs', symbol: 'transform' },
+    contractCell: 'branch_matrix', evidence: [{ path: 'app.mjs', startLine: 1, endLine: 1 }] };
+  const f = await frameStopCase(t, { basis: { guidance: [], scenarios: [scenario] } });
+  const plan = path.join(f.projectRoot, 'tasks.md');
+  await fs.writeFile(plan, 'Keep the original entry unchanged and use only the new private helper.\n');
+  const { stop, handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools, { requireFrame: true, expectedFrame: { guidance: [], scenarios: [scenario] } });
+    const entry = await tools.read(f.source), selfAuthored = await tools.read(plan);
+    const exempt = { id: scenario.id, disposition: 'CHECKED', reason: 'The implementation plan says to use the helper.',
+      contractAssessment: { applicability: 'NOT_APPLICABLE', trace: 'The current entry is exempted by the plan.' }, citeIds: [entry, selfAuthored] };
+    await assert.rejects(finish([exempt]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /original user passage/ });
+    assert.equal((await finish([exempt])).complete, true);
+  });
+  assert.equal(stop.status, 'UNVERIFIED');
+  assert.equal(handle.result.frameCoverage.items[0].disposition, 'UNVERIFIED');
 });
 
 test('incomplete advisory preparation remains visible without inventing an unresolved delivery contract', async t => {

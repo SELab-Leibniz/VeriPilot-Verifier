@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isolatedRegressionResult, triageRegressionFailures, reviewedRegressionFailures, applyCollateralReceipt } from '../lib/runtime-v2/regression-triage.mjs';
+import { isolatedRegressionResult, triageRegressionFailures, reviewedRegressionFailures, applyCollateralReceipt, bindRegressionAuthorization } from '../lib/runtime-v2/regression-triage.mjs';
 import { regressionCaseScope } from '../scripts/bench/arkts-regression-check.mjs';
 import { normalizeRegressionCheck } from '../lib/runtime-v2/stop-correction-config.mjs';
 import fs from 'node:fs/promises';
@@ -46,6 +46,57 @@ test('mixed legacy explanations need explicit authorization and never waive a gl
       disposition: { status, reason: 'Not decided.', explanations: [{ failure: 'one', reason: 'A proposed explanation.', authorization }], cases: [] } });
     assert.equal(result.cases[0].verdict, 'UNVERIFIED');
   }
+});
+
+test('authorization on a restored case binds its actual source line and a saved user requirement', () => {
+  const failure = { id: 'old-case', originalTest: { path: 'test/config.test.mjs', line: 4, end: 12, sourceSha256: 'original' } };
+  const inventory = { complete: true, failures: [failure] };
+  const expectation = 'expect(outcome.state).toBe("previous");';
+  const claim = { testLine: 9, expectation, requirementId: 'requested-field-change' };
+  const bindAuthorization = (item, authorization) => bindRegressionAuthorization({ failure: item, claim: authorization,
+    originalLine: line => line === 9 ? `  ${expectation}` : undefined,
+    originalRequirement: id => id === claim.requirementId ? { kind: 'USER_MESSAGE', ref: 'user-request' } : { kind: 'STANDING' } });
+  const review = authorization => reviewedRegressionFailures({ inventory, hasDeviation: () => false, bindAuthorization,
+    disposition: { status: 'REVIEWED', cases: [{ id: failure.id, verdict: 'AUTHORIZED_CHANGE', reason: 'The request replaces the state.', authorization }] } });
+  const result = review(claim);
+  assert.equal(result.status, 'EXPLAINED');
+  assert.deepEqual(result.cases[0].authorization, { path: failure.originalTest.path, line: 9, expectation,
+    sourceSha256: 'original', requirementId: claim.requirementId, requirementRef: 'user-request' });
+  for (const missing of [undefined, { ...claim, testLine: 13 }, { ...claim, expectation: 'different source' },
+    { ...claim, requirementId: 'standing-regression-check' }]) assert.equal(review(missing).status, 'UNVERIFIED');
+});
+
+test('a changed state expectation cannot authorize failure of the original operation or loss of its result', () => {
+  const test = { path: 'test/record.test.mjs', line: 8, end: 12 };
+  const decide = (expectation, observedDiagnostic, text) => bindRegressionAuthorization({
+    failure: { originalTest: test, observedDiagnostics: [observedDiagnostic] },
+    claim: { testLine: 9, expectation, requirementId: 'M16' },
+    originalLine: () => expectation,
+    originalRequirement: () => ({ kind: 'USER_MESSAGE', ref: 'request', text }),
+  });
+  const success = 'expect(result.success).assertTrue()';
+  const wrongFlag = 'expect true, actualValue is false';
+  const value = 'expect(record?.enabled).assertFalse()';
+  const absent = 'expect false, actualValue is undefined';
+  for (const [expectation, diagnosis] of [[success, wrongFlag], [value, absent]]) {
+    assert.equal(decide(expectation, diagnosis, 'Apply the new state to records while preserving their existing details.'), null);
+  }
+  assert(decide(success, wrongFlag, 'Reject this operation for a disabled account.'));
+  assert(decide(value, absent, 'Remove this record from the result when its key is blank.'));
+  assert(decide('expect(record.enabled).assertFalse()', 'expect false, actualValue is true', 'Set the record to enabled.'));
+});
+
+test('an observed failed assertion prevents authorization based on a later assertion in the same test', () => {
+  const test = { path: 'test/record.test.mjs', line: 8, end: 12 };
+  const failure = { originalTest: test, failedAssertion: { path: test.path, line: 9 } };
+  const lines = { 9: 'expect(result.success).assertTrue()', 10: 'expect(result.enabled).assertFalse()' };
+  const diagnostic = {};
+  const decide = testLine => bindRegressionAuthorization({ failure, originalLine: line => lines[line], diagnostic,
+    claim: { testLine, expectation: lines[testLine], requirementId: 'original-clause' },
+    originalRequirement: () => ({ kind: 'USER_MESSAGE', ref: 'request', text: 'Reject the operation under this setup.' }) });
+  assert.equal(decide(10), null);
+  assert.match(diagnostic.reason, /actually failed at test\/record\.test\.mjs:9/u);
+  assert.equal(decide(9).line, 9);
 });
 
 test('both regression formats reject unknown IDs and duplicates within their own list', () => {

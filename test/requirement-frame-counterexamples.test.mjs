@@ -246,7 +246,7 @@ test('a legacy cached brief is regenerated before it can claim independent count
   assert.equal(oldStop.preparation.counterexampleAuditVersion, 0);
   await f.prompt();
   const regenerated = await f.frame();
-  assert.equal(regenerated.counterexampleAuditVersion, 1);
+  assert.equal(regenerated.counterexampleAuditVersion, 2);
   assert(f.calls.length > before, 'legacy advice cannot bypass the new independent-counterexample preparation');
 });
 

@@ -1,3 +1,15 @@
+// The runner can exit successfully after running failing assertions. Its
+// completed aggregate is a separate result from the process exit status.
+export function parseHypiumSummary(text) {
+  const footer = text.trimEnd().split(/\r?\n/u).at(-1)?.trim();
+  const match = /^Tests run: (\d+), Failure: (\d+), Error: (\d+), Pass: (\d+), Ignore: (\d+)$/u.exec(footer ?? '');
+  if (!match) return null;
+  const [total, failure, error, passed, ignored] = match.slice(1).map(Number);
+  if (![total, failure, error, passed, ignored].every(Number.isSafeInteger)
+    || total < 1 || total !== failure + error + passed + ignored) return null;
+  return { total, failure, error, passed, ignored };
+}
+
 // Parse actual runtime events, not the known-noisy SDK summary names. Missing,
 // ambiguous, ignored and unfinished cases stay distinct from genuine failures.
 export function parseHypium(text, module = 'entry') {

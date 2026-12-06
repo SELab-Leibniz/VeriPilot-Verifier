@@ -52,7 +52,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "mode": { "type": "string", "enum": ["normal", "unattended"], "default": "normal", "description": "RC 后台审批：普通模式在所属聊天中确认；无人值守只自动授权本次 RC 的专用工具。" },
+          "mode": { "type": "string", "enum": ["normal", "unattended"], "default": "normal", "description": "原生私有 Agent 的后台审批。普通模式在所属聊天中确认，无人值守自动授权本次 RC 的专用工具。" },
           "confirmationTimeoutMs": { "type": "integer", "minimum": 1000, "maximum": 86400000, "default": 300000 }
         }
       },
@@ -67,7 +67,23 @@
       },
       "reviewerModel": {
         "type": "string",
-        "description": "Configured OpenClaw provider/model for reviewers; defaults to the active model."
+        "description": "Configured OpenClaw provider/model for the native private Agent backend; defaults to the active model."
+      },
+      "privateAgent": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "backend": {
+            "type": "string",
+            "enum": ["claude-code", "native"],
+            "description": "Execution backend for RC private Agents. The MA market package defaults to Claude Code; the OpenClaw package defaults to native."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional Claude Code model override for RC private Agents."
+          }
+        }
       },
       "stopReviewEngine": {
         "type": "string",
@@ -133,7 +149,7 @@
         "minimum": 0,
         "maximum": 2147483647,
         "default": 0,
-        "description": "Minimum delay in milliseconds between native RC private Agent runs when agentConcurrency is 1. The delay starts at native settlement and counts toward queued runs' existing deadlines."
+        "description": "Minimum delay in milliseconds between RC private Agent runs when agentConcurrency is 1. The delay starts at settlement and counts toward queued runs' existing deadlines."
       },
       "finalizeReviewWaitMs": {
         "type": "integer",

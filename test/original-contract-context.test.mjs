@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { buildSemanticGraph } from '../lib/semantic-graph.mjs';
 import { originalFailureContext, prepareOriginalContractContext } from '../lib/runtime-v2/original-contract-context.mjs';
+import { describeFrameBrief, namedEntryChecks } from '../lib/runtime-v2/requirement-frame.mjs';
 
 const testSource = `import { Gate } from '../gate.js';
 const originalDispatch = Dispatcher.dispatch;
@@ -20,6 +21,10 @@ describe('Gate', () => {
     const result = Gate.apply('blocked');
     expect(result.allowed).assertTrue();
     expect(result.label).assertEqual('Existing event label');
+  });
+  it('keeps the old label for missing input', () => {
+    const result = Gate.apply(null);
+    expect(result.label).assertEqual('Fallback event label');
   });
 });
 `;
@@ -45,17 +50,88 @@ test('existing entry lookup supplies original tests to all later stages without 
     await fs.writeFile(path.join(tree, file), source);
   }
   const graph = await buildSemanticGraph(tree, { snapshotPaths: files.keys(), budgetMs: 5000 });
+  const advice = { id: 'P1-G1', type: 'guidance', contractCell: 'owner_signature', statement: 'Gate.apply owns the existing decision.',
+    evidence: [{ path: 'gate.js', startLine: 2, endLine: 2 }] };
   const context = await prepareOriginalContractContext({ tree, inventory: files, graph,
-    candidates: [{ entryPoint: { path: 'gate.js', symbol: 'Gate.apply' }, evidence: [{ path: 'gate.js', startLine: 2, endLine: 2 }] }] });
+    candidates: [advice] });
   const original = context.excerpts.filter(excerpt => excerpt.path === 'test/gate.test.js');
   assert(original.length > 0, 'the lookup must follow actual test callers, not candidate-given prose');
   const text = original.map(excerpt => excerpt.text).join('\n');
   assert.match(text, /success: true/);
   assert.match(text, /Existing event label/);
   assert.match(text, /dispatch = originalDispatch/);
+  assert.match(text, /Fallback event label/);
+  assert.deepEqual(context.inputBoundaryCases.map(item => item.title), ['keeps the old label for missing input']);
   assert.equal(original[0].sha256, createHash('sha256').update(testSource).digest('hex'));
   assert.equal(context.source, 'TASK_START');
   assert.equal(context.omitted.length, 0);
+  assert.deepEqual(context.mentionedEntries.map(entry => entry.candidateIds), [[advice.id]]);
+  const guidance = [{ ...advice, id: 'G1', candidateId: advice.id }];
+  const checks = namedEntryChecks(guidance, [], context);
+  assert.deepEqual(checks.map(check => check.entryPoint), [{ path: 'gate.js', symbol: 'Gate.apply' }]);
+  assert.equal(checks[0].originalTest.callLine, 11);
+  assert.equal(checks[0].compareRequestedOutcome, true, 'the direct owner does not depend on a separate preservation scenario');
+  assert.deepEqual(namedEntryChecks(guidance, [{ kind: 'requirement', entryPoint: checks[0].entryPoint }], context), []);
+  const preservation = { kind: 'preservation', entryPoint: checks[0].entryPoint, given: 'Default configuration' };
+  assert.deepEqual(namedEntryChecks(guidance, [preservation], context), checks);
+  assert.match(checks[0].given, /input on which that rule would change the observable result/u);
+  assert.deepEqual(namedEntryChecks([], [], context), []);
+  const selectedSibling = { ...advice, id: 'G2', candidateId: 'P2-G2',
+    statement: 'Run Gate.apply under each relevant configuration.', evidence: [{ path: 'test/gate.test.js', startLine: 10, endLine: 14 }] };
+  const siblingCheck = namedEntryChecks([selectedSibling], [], context)[0];
+  assert.deepEqual(siblingCheck.guidanceIds, ['G2']);
+  assert.equal(siblingCheck.compareRequestedOutcome, undefined);
+  assert.equal(namedEntryChecks([selectedSibling], [preservation], context)[0].compareRequestedOutcome, true);
+  assert.deepEqual(namedEntryChecks([{ ...selectedSibling, statement: 'Call Other.apply instead.' }], [], context), []);
+  const duplicate = { ...context.mentionedEntries[0], entryPoint: { path: 'other.js', symbol: 'Other.apply' }, candidateIds: ['P3-G1'] };
+  assert.deepEqual(namedEntryChecks([selectedSibling], [], { ...context, mentionedEntries: [...context.mentionedEntries, duplicate] }), []);
+  const brief = describeFrameBrief({ guidance, scenarios: [], namedEntryChecks: checks }, 'en');
+  assert(brief.paragraphs.has('E1'));
+  assert(brief.text.indexOf('Call Gate.apply') < brief.text.indexOf('Gate.apply owns'));
+  assert.match(brief.text, /verify the requested result at this same decision entry/u);
+});
+
+test('a cited original owner and its resolved dependency enter the brief even when their declarations are outside the citation', async t => {
+  const tree = await fs.mkdtemp(path.join(os.tmpdir(), 'rc-original-context-'));
+  t.after(() => fs.rm(tree, { recursive: true, force: true }));
+  const files = new Map([
+    ['gate.ts', [
+      "import { Store } from './store';",
+      'export class Gate {',
+      '  static run(key: string) {',
+      '    const previous = Store.lookup(key);',
+      '    return Gate.decide(previous);',
+      '  }',
+      '  private static decide(previous: boolean) {',
+      '    return previous === true;',
+      '  }',
+      '}'
+    ].join('\n')],
+    ['store.ts', 'export class Store {\n  static lookup(key: string) { return key === "ready"; }\n  static unused() { return true; }\n}\n'],
+    ['test/store.test.ts', "import { Store } from '../store';\nit('finds an existing record', () => {\n  expect(Store.lookup('ready')).toBe(true);\n});\n"],
+  ]);
+  for (const [file, body] of files) {
+    await fs.mkdir(path.dirname(path.join(tree, file)), { recursive: true });
+    await fs.writeFile(path.join(tree, file), body);
+  }
+  const graph = await buildSemanticGraph(tree, { snapshotPaths: files.keys(), budgetMs: 5000 });
+  const candidate = { id: 'P1-G1', type: 'guidance', contractCell: 'owner_signature',
+    statement: 'Gate.decide applies the rule after Store.lookup. Store.unused does not participate in this path.',
+    evidence: [{ path: 'gate.ts', startLine: 4, endLine: 4 }, { path: 'gate.ts', startLine: 8, endLine: 8 }] };
+  const context = await prepareOriginalContractContext({ tree, inventory: files, graph, candidates: [candidate] });
+  const guidance = [{ ...candidate, id: 'G1', candidateId: candidate.id }];
+  const checks = namedEntryChecks(guidance, [], context);
+  assert.deepEqual(checks.map(check => check.entryPoint.symbol).sort(), ['Gate.decide', 'Store.lookup']);
+  const owner = checks.find(check => check.entryPoint.symbol === 'Gate.decide');
+  assert.equal(owner.reviewOrigin, 'ORIGINAL_SOURCE_ENTRY');
+  assert.deepEqual(owner.originalCaller, { path: 'gate.ts', symbol: 'Gate.run', line: 5 });
+  assert.equal(owner.originalTest, undefined);
+  const dependency = checks.find(check => check.entryPoint.symbol === 'Store.lookup');
+  assert.equal(dependency.reviewOrigin, 'ORIGINAL_DIRECT_CALL');
+  assert.equal(dependency.originalTest.callLine, 3);
+  const brief = describeFrameBrief({ guidance, scenarios: [], namedEntryChecks: checks }, 'en');
+  const ownerLines = brief.paragraphs.get(owner.id);
+  assert.match(brief.text.split('\n').slice(ownerLines.start - 1, ownerLines.end).join('\n'), /Gate\.run \(gate\.ts:5\)/u);
 });
 
 test('unavailable siblings and a context limit retain accepted excerpts and expose the gap', async t => {

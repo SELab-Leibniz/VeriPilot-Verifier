@@ -3,7 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveStopCitations } from '../lib/runtime-v2/stop-citations.mjs';
+import { prepareNamedEntryEvidence, resolveNamedEntryEvidence, resolveStopCitations } from '../lib/runtime-v2/stop-citations.mjs';
 import { sha256 } from '../lib/runtime-v2/utils.mjs';
 import { reviewedRegressionFailures } from '../lib/runtime-v2/regression-triage.mjs';
 
@@ -62,6 +62,29 @@ test('changed citation bytes and cancelled ownership cannot be published as curr
   await assert.rejects(resolveStopCitations(ctx, { citeIds: ['source.txt:1'] }, root), { code: 'BASELINE_INPUT_CHANGED' });
   ctx.active = () => { throw Object.assign(new Error('cancelled'), { code: 'TASK_CANCELLED' }); };
   await assert.rejects(resolveStopCitations(ctx, { citeIds: ['source.txt:1'] }, root), { code: 'TASK_CANCELLED' });
+});
+
+test('preloaded named declarations bind only the same current entry and bytes', async t => {
+  const { root, ctx } = await fixture(t);
+  ctx.evidence.reads = [];
+  const source = 'const client = {};\nclient.onResult = (value) => value;\nexport function other() { return 2; }\n';
+  await fs.writeFile(path.join(root, 'worker.ts'), source);
+  const entry = { path: 'worker.ts', symbol: 'client.onResult' };
+  const isProgramOwned = () => false;
+  const prepared = await prepareNamedEntryEvidence(entry, root, isProgramOwned);
+  assert.equal(prepared.line, 2);
+  assert.match(prepared.excerpt, /^2: client\.onResult/u);
+  const [ref] = await resolveNamedEntryEvidence(ctx, entry, {}, root, isProgramOwned, prepared);
+  assert.equal(ref.sha256, sha256(source));
+  assert.equal(ref.start, 2);
+  assert.equal(ref.programPreloaded, true);
+  assert.deepEqual(ctx.evidence.reads, []);
+  assert.equal(await prepareNamedEntryEvidence(entry, root, () => true), null);
+  await assert.rejects(resolveNamedEntryEvidence(ctx, { ...entry, symbol: 'other' }, {}, root, isProgramOwned, prepared),
+    { code: 'TASK_CITATION_INVALID' });
+  await fs.writeFile(path.join(root, 'worker.ts'), source.replace('=> value;', '=> false;'));
+  await assert.rejects(resolveNamedEntryEvidence(ctx, entry, {}, root, isProgramOwned, prepared),
+    { code: 'TASK_CITATION_INVALID' });
 });
 
 test('remaining regressions are decided per case; missing decisions or unsaved deviations remain unresolved', () => {

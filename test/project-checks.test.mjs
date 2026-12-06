@@ -40,10 +40,12 @@ test('project checks require explicit source-bound configuration and round-trip 
   assert.deepEqual(normalizeProjectChecks(configured.projectChecks), configured.projectChecks);
   assert(Object.isFrozen(configured.projectChecks[0].command));
   validateProjectConfig({ version: 2, artifacts: [], dynamicGroundTruth: { enabled: false },
-    stopCorrection: { enabled: true, originalRequirementsBasis: true, projectChecks: [value] } }, 'config.yaml');
+    stopCorrection: { enabled: true, originalRequirementsBasis: true,
+      projectChecks: [{ ...value, resultSource: 'external-execution' }] } }, 'config.yaml');
   for (const checks of [null, [value, value], [{ ...value, id: 1 }], [{ ...value, enabled: null }],
     [{ ...value, command: 'node tools/check.mjs' }], [{ ...value, command: [] }],
     [{ ...value, cwd: '../outside' }], [{ ...value, shell: true }], [{ ...value, metrics: ['M16'] }],
+    [{ ...value, resultSource: 'untrusted' }], [{ ...value, resultSource: null }],
     [{ ...value, source: { ...value.source, path: '../rules.md' } }],
     [{ ...value, source: { ...value.source, end: 0 } }],
     [{ ...value, source: { ...value.source, sha256: 'unknown' } }],
@@ -86,6 +88,25 @@ test('real failures and bounded timeout attempts retain their evidence without a
   const attempts = await Promise.all((await fs.readdir(path.join(f.control, 'checks'))).filter(name => name.startsWith('attempt-'))
     .map(async name => JSON.parse(await fs.readFile(path.join(f.control, 'checks', name), 'utf8'))));
   assert(attempts.some(value => value.reason === 'TIMEOUT' && value.timedOut));
+});
+
+test('external execution observers read live results and never treat absent receipts as execution', async t => {
+  const f = await fixture(t);
+  const receipt = path.join(f.control, 'external-receipt.txt');
+  const checks = [f.config({ resultSource: 'external-execution', command: [process.execPath, '-e',
+    `const status = require('node:fs').readFileSync(${JSON.stringify(receipt)}, 'utf8'); console.log(status);
+    process.exit({ success: 0, failure: 1 }[status] ?? 2)`] })];
+  for (const [result, expected, confirmed] of [
+    ['missing', 'UNAVAILABLE', false], ['success', 'PASSED', true],
+    ['failure', 'FAILED', true], ['stale', 'UNAVAILABLE', false],
+  ]) {
+    await fs.writeFile(receipt, result);
+    const check = (await f.run(checks)).checks[0];
+    assert.equal(check.status, expected);
+    assert.equal(check.outputTail.trim(), result);
+    assert.equal(check.executionConfirmed, confirmed);
+    assert.equal(check.cached, false);
+  }
 });
 
 test('a cached command result cannot retire a changed selected acceptance premise', async t => {
@@ -171,7 +192,8 @@ test('Stop defers configured execution outside the native call and exposes attri
     { type: 'assistant', uuid: 'completion', message: { content: 'Task complete.' } }].map(JSON.stringify).join('\n') + '\n');
   const runtimeV2 = compileRuntimeV2Config({ version: 2, dynamicGroundTruth: { enabled: false }, stopCorrection: {
     enabled: true, originalRequirementsBasis: true, deviationOnly: false, metrics: { M13: true, M16: false },
-    projectChecks: [{ id: 'public-acceptance', metrics: ['M13'], source: { path: 'AGENTS.md', sha256: sha256(rules), start: 1, end: 1 },
+    projectChecks: [{ id: 'public-acceptance', metrics: ['M13'], resultSource: 'external-execution',
+      source: { path: 'AGENTS.md', sha256: sha256(rules), start: 1, end: 1 },
       command: [process.execPath, '-e', "console.log('actual configured project execution')"] }] } });
   let observed = false, deferred = false, failure;
   const reviewerFactory = input => {
@@ -192,6 +214,10 @@ test('Stop defers configured execution outside the native call and exposes attri
         const read = await api.read(evidence);
         assert.match(read.content.map(block => block.text ?? '').join('\n'), /actual configured project execution/u);
         const object = checklist.items.find(item => item.metricId === 'M13');
+        const incomplete = await api.submit('submit_review', { taskId: object.taskId, verdict: 'PASS',
+          reason: 'The assistant says the acceptance command ran.', citeIds: [] });
+        assert.equal(incomplete.code, 'EXECUTION_PROOF_REQUIRED');
+        assert.deepEqual(incomplete.programExecutionFiles, [evidence]);
         await api.submit('submit_review', { taskId: object.taskId, verdict: 'PASS',
           reason: 'The configured acceptance command actually completed for this unchanged candidate.', citeIds: [read.details.citation.citeId] });
         await api.submit('finish_stop_review', { summary: 'Reviewed the actual project command result.' });

@@ -28,6 +28,27 @@ test('a drained tool-warning terminal is reviewed only with exact successful sto
   assert.equal(f.manager.snapshot(identity).reviewStatus, 'PASS');
 });
 
+test('Process warnings from completed MA runs preserve the gateway error and admit Stop', () => {
+  const historical = [
+    { runId: 'a7f13801-1fe6-439e-9782-a2ed1ec4a55e', endedAt: 1796399474983, error: '⚠️ 🧰 Process: `oceanic-breeze` failed' },
+    { runId: 'eb8081e3-e3f1-4b1d-a15e-0409fa7f39db', endedAt: 1796393734435, error: '⚠️ 🧰 Process: `tide-willow` failed' },
+  ];
+  for (const receipt of historical) {
+    const terminal = { ...receipt, status: 'error' };
+    const completion = { runId: terminal.runId, success: true, event: 'agent_end' };
+    assert.deepEqual(completedToolWarningTerminal(terminal, completion), {
+      ...terminal, status: 'ok', gatewayStatus: 'error', completedWithToolWarning: true,
+    });
+    assert.equal(terminal.status, 'error');
+    assert.equal(completedToolWarningTerminal(terminal, null), terminal);
+    assert.equal(completedToolWarningTerminal(terminal, { ...completion, runId: 'different-run' }), terminal);
+    assert.equal(completedToolWarningTerminal(terminal, { ...completion, success: false }), terminal);
+    assert.equal(completedToolWarningTerminal(terminal, { ...completion, stopReason: 'aborted' }), terminal);
+    const unrelated = { ...terminal, error: '⚠️ 🧰 Process: provider failed to return an answer' };
+    assert.equal(completedToolWarningTerminal(unrelated, completion), unrelated);
+  }
+});
+
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const pause = ms => new Promise(r => setTimeout(r, ms));
 async function fixture(t, overrides = {}) {

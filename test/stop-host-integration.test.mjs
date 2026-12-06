@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from 'node:child_process';
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -135,6 +136,32 @@ test('an unpublished native assessment closes honestly with a reason and an actu
   assert.equal((await f.store.inspect('session')).used,0);
   assert.equal(notices.filter(value=>value.method==='chat.inject').length,1);
   assert.match(notices.find(value=>value.method==='chat.inject').params.message,/UNVERIFIED.*STOP_ASSESSMENT_EVIDENCECHANGED/su);
+});
+
+test('native Stop publishes when an earlier read of an ignored test report is refreshed during review', async t => {
+  let release, started;
+  const ready = new Promise(resolve => { started = resolve; });
+  const f = await nativeFixture(t, 'PASS', { reviewWait: async () => {
+    started();
+    await new Promise(resolve => { release = resolve; });
+  } });
+  execFileSync('git', ['init', '-q'], { cwd: f.root, windowsHide: true });
+  await fs.writeFile(path.join(f.root, '.gitignore'), 'generated/\n');
+  await fs.mkdir(path.join(f.root, 'generated'));
+  const report = path.join(f.root, 'generated/report.txt');
+  await fs.writeFile(report, 'earlier report');
+  await f.start();
+  await f.runtime.beforeTool({ toolName: 'read', toolCallId: 'read-previous-report', params: { path: report } }, f.ctx);
+  const stopping = f.stop();
+  const opening = await Promise.race([ready.then(() => ({ started: true })), stopping.then(record => ({ record }))]);
+  assert.equal(opening.started, true, JSON.stringify({ record: opening.record, warnings: f.warnings }));
+  await fs.writeFile(report, 'completed host verification report');
+  release();
+  const record = await stopping;
+  await f.runtime.waitForNativeReviews({ drain: true, settle: true });
+  assert.equal(record.reviewStatus, 'NO_DEVIATION_FOUND', JSON.stringify({ record, warnings: f.warnings }));
+  const task = await findTask({ projectRoot: f.root, sessionId: 'session' });
+  assert.equal(task.verification.evidence.files.includes(report), false);
 });
 
 test("native unsupported start bridge releases its chain with the confirmed deviation and no legacy dispatch", async t => {
@@ -419,6 +446,8 @@ test("Gateway recovery preserves legacy pending tasks without replay and reconci
 
 for (const scenario of [
   { name: "no confirmed deviation", verdict: "PASS", status: "NO_DEVIATION_FOUND", options: { startProtocol: true } },
+  { name: "completed MA run with a Process warning", verdict: "PASS", status: "NO_DEVIATION_FOUND",
+    terminalStatus: "error", terminalError: '⚠️ 🧰 Process: `oceanic-breeze` failed', completed: true, options: { startProtocol: true } },
   { name: "Stop disabled", status: "DISABLED", options: { enabled: false } },
   { name: "all metrics disabled", status: "DISABLED", options: { metricEnabled: false } },
   { name: "session quota exhausted", reason: "SESSION_CORRECTION_LIMIT", status: "DEVIATION", options: { startProtocol: true, sessionLimit: 0 } },
@@ -450,7 +479,12 @@ for (const scenario of [
   assert.equal(acknowledgements.length, 0); assert.equal(sent.length, 0);
   assert.equal(f.runtime.sessionInputMode(record), "WAIT");
   assert.equal((await f.runtime.beforeAgentRun({ prompt: "Next task" }, { ...f.ctx, runId: "bypass" })).outcome, "block");
-  release({ runId: f.ctx.runId, status: scenario.terminalStatus ?? "ok" });
+  if (scenario.completed) {
+    await f.runtime.agentEnd({ runId: f.ctx.runId, success: true,
+      messages: [{ role: "assistant", content: payload.text, stopReason: "stop" }] }, f.ctx);
+    assert.equal(f.runtime.postRuns.byId(record.id).phase, "FINALIZING");
+  }
+  release({ runId: f.ctx.runId, status: scenario.terminalStatus ?? "ok", error: scenario.terminalError });
   await settlePrepared(f);
   assert.deepEqual(sent, []);
   const current = f.runtime.postRuns.byId(record.id);

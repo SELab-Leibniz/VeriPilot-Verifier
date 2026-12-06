@@ -188,11 +188,20 @@ test('complete review runs original regression before the first model scope and 
       const current = await cite('src/settings.mjs'), original = await cite('test/settings.test.mjs');
       for (const item of checklist.items) if (item.taskId !== standing.taskId)
         await submit('submit_review', { taskId: item.taskId, verdict: 'UNVERIFIED', reason: 'This fixture reviews only the preserved fallback contract.' });
-      await submit('submit_review', { taskId: standing.taskId, verdict: 'DEVIATION', citeIds: [current, original],
-        reason: 'Unsupported lengths no longer use the original DEFAULT_INDEX; the original test and setup were not rewritten.' });
+      await submit('submit_review', { taskId: standing.taskId, verdict: 'PASS', citeIds: [current],
+        reason: 'The original fallback appeared to be preserved before reading the test.' });
       const failures = standing.regressionEvidence.programRun.failureInventory.failures;
-      return { regressionCheck: { status: 'REVIEWED', reason: 'Original preserved fallback fails.', cases: failures.map(x => ({
+      const finishing = { regressionCheck: { status: 'REVIEWED', reason: 'Original preserved fallback fails.', cases: failures.map(x => ({
         id: x.id, verdict: 'REGRESSION', objectId: standing.taskId, reason: 'The request adds one option and does not replace the unsupported-input fallback.' })) } };
+      await assert.rejects(submit('finish_stop_review', { summary: 'Observed the contradiction.', ...finishing }),
+        { code: 'REVIEW_REGRESSION_DEVIATION_REQUIRED' });
+      const correction = { taskId: standing.taskId, verdict: 'DEVIATION',
+        reason: 'Unsupported lengths no longer use the original DEFAULT_INDEX; the original test and setup were not rewritten.' };
+      await assert.rejects(submit('submit_review', { ...correction, citeIds: ['unknown'] }), { code: 'TASK_CITATION_INVALID' });
+      const saved = await submit('submit_review', { ...correction, citeIds: [current, original] });
+      assert.equal(saved.saved, true);
+      await assert.rejects(submit('submit_review', { ...correction, citeIds: [current, original] }), { code: 'TASK_SUBMISSION_CONFLICT' });
+      return finishing;
     } });
   assert(observedBeforeModel);
   assert.equal(result.stop.status, 'UNVERIFIED');
@@ -470,6 +479,29 @@ test('an unresolved original-test check is recorded without changing a completed
   assert.deepEqual(evaluation.unverifiedItems, result.stop.review.unverifiedItems);
 });
 
+test('a named original failure keeps an otherwise complete task review unverified', async t => {
+  const { result } = await regressionStop(t, { deviationOnly: false,
+    regressionCheck: { enabled: true, command: [process.execPath, 'tools/check.mjs'] },
+    script: async ({ standing, checklist, submit, cite }) => {
+      const [failure] = standing.regressionEvidence.programRun.failureInventory.failures;
+      assert(failure, 'the original execution supplies a named failing case');
+      const current = await cite('src/settings.mjs');
+      for (const item of checklist.items) {
+        const proposal = { taskId: item.taskId, verdict: 'PASS', citeIds: [current],
+          reason: 'OPTIONS now includes 24 and applyPolicy records its index for that input.' };
+        const first = await submit('submit_review', proposal);
+        if (first.saved === false) assert.equal((await submit('submit_review', proposal)).saved, true);
+      }
+      return { regressionCheck: { status: 'REVIEWED', reason: 'The preserved fallback still needs a decision.',
+        cases: [{ id: failure.id, verdict: 'UNVERIFIED', reason: 'The original fallback check failed and its cause is unresolved.' }] } };
+    } });
+  assert.equal(result.stop.status, 'UNVERIFIED');
+  assert.equal(result.stop.verificationIncomplete, true);
+  assert.equal(result.stop.admission, null);
+  assert(result.stop.review.metricObjectJudgements.every(row => row.judgement === 'PASS'));
+  assert(result.stop.review.unverifiedItems.some(row => row.type === 'REGRESSION_CHECK'));
+});
+
 test('remaining regression cases accept reviewer decisions without authorization quotes or session reads', async t => {
   const { result, f } = await regressionStop(t, { request: `${REQUEST} ${AUTHORIZED_FALLBACK}`,
     regressionCheck: { enabled: true, command: [process.execPath, 'tools/check.mjs'] },
@@ -501,6 +533,27 @@ test('a captured task start supplies original setup and source despite a later c
   assert.deepEqual(result.stop.review.unverifiedItems, []);
 });
 
+test('a restored regression authorization missing its assertion can be resubmitted', async t => {
+  const { result } = await regressionStop(t, { request: `${REQUEST} ${AUTHORIZED_FALLBACK}`,
+    regressionCheck: { enabled: true, command: [process.execPath, 'tools/arkts-regression-check.mjs', '--original-tests'] },
+    mutateProject: root => fs.copyFile(path.join(root, 'tools/check.mjs'), path.join(root, 'tools/arkts-regression-check.mjs')),
+    afterStart: async () => {},
+    script: async ({ standing, checklist, submit }) => {
+      const [failure] = standing.regressionEvidence.programRun.failureInventory.failures;
+      const decision = { id: failure.id, verdict: 'AUTHORIZED_CHANGE', reason: 'Unsupported lengths now use the requested index.' };
+      const disposition = { status: 'REVIEWED', reason: decision.reason };
+      await assert.rejects(submit('finish_stop_review', { summary: decision.reason,
+        regressionCheck: { ...disposition, cases: [decision] } }), { code: 'REVIEW_REGRESSION_AUTHORIZATION_REQUIRED' });
+      const testLine = Number(failure.originalTest.context.split('\n').find(line => line.includes(OLD_FALLBACK)).split(':')[0]);
+      const requirementId = checklist.items.find(item => item.taskId !== standing.taskId).taskId;
+      return { regressionCheck: { ...disposition, cases: [{ ...decision,
+        authorization: { testLine, expectation: OLD_FALLBACK, requirementId } }] } };
+    } });
+  assert.equal(result.stop.status, 'NO_DEVIATION_FOUND');
+  assert.equal(result.stop.review.regressionCheck.cases[0].verdict, 'AUTHORIZED_CHANGE');
+  assert.deepEqual(result.stop.review.unverifiedItems, []);
+});
+
 test('one decided failure does not explain an omitted preserved contract, and a supported regression is dispatched', async t => {
   for (const confirmed of [false, true]) {
     const { result } = await regressionStop(t, { request: `${REQUEST} ${AUTHORIZED_FALLBACK}`,
@@ -516,9 +569,9 @@ test('one decided failure does not explain an omitted preserved contract, and a 
           ...(confirmed ? [{ id: preserved.id, verdict: 'REGRESSION', objectId: standing.taskId, reason: 'The supported index changed without authorization.' }] : []),
         ] } };
       } });
-    assert.equal(result.stop.status, confirmed ? 'DEVIATION' : 'NO_DEVIATION_FOUND');
+    assert.equal(result.stop.status, confirmed ? 'DEVIATION' : 'UNVERIFIED');
     assert.equal(result.stop.review.unverifiedItems.length, confirmed ? 0 : 1);
-    if (!confirmed) assert.equal(result.stop.feedback, null);
+    if (!confirmed) assert.equal(result.stop.admission, null);
   }
 });
 

@@ -505,6 +505,8 @@
               "cwd": { "type": "string", "minLength": 1, "default": "." },
               "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 2147483647 },
               "maxOutputBytes": { "type": "integer", "minimum": 1024, "maximum": 4194304 },
+              "resultSource": { "const": "external-execution",
+                "description": "Read a current external execution receipt. Exit 0 means confirmed success, exit 1 confirmed failure, and other exits mean unavailable evidence. Each observer invocation reads current evidence instead of reusing a cached result." },
               "metrics": { "type": "array", "minItems": 1, "uniqueItems": true,
                 "items": { "type": "string", "enum": ["M13", "M14", "M15"] } },
               "inputs": { "type": "array", "description": "Optional task-start SHA256 pins for verification scripts and their helpers; at most 64, enforced by normalization.",

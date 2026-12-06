@@ -73,8 +73,10 @@ export default function testsuite(): void { contractProbe() }
 
 // A Stop may already have observed the source tree, including build caches.
 // Run the mutating toolchain in a sibling snapshot, outside that observed tree.
-export async function prepareRegressionWorkspace(project, { originalTestCommit, signal } = {}) {
+export async function prepareRegressionWorkspace(project, { originalTestCommit, preparedDependencies = false, signal } = {}) {
   const source = await fs.realpath(project);
+  if (preparedDependencies && !(await fs.stat(path.join(source, 'oh_modules'))).isDirectory())
+    throw new Error('Prepared public oh_modules is unavailable.');
   const options = { cwd: source, windowsHide: true, signal, maxBuffer: 8 * 1024 * 1024 };
   let testRoots = [];
   if (originalTestCommit !== undefined) {
@@ -90,7 +92,9 @@ export async function prepareRegressionWorkspace(project, { originalTestCommit, 
   await fs.cp(source, workspace, { recursive: true, dereference: true,
     filter(file) {
       if (file === source) return true;
-      return !generated.has(path.basename(file)) && (!originalTestCommit || !suiteRoot.test(path.relative(source, file).replaceAll('\\', '/')));
+      const name = path.basename(file);
+      return (!generated.has(name) || preparedDependencies && name === 'oh_modules')
+        && (!originalTestCommit || !suiteRoot.test(path.relative(source, file).replaceAll('\\', '/')));
     } });
   if (originalTestCommit) {
     const archive = `${workspace}.tar`;

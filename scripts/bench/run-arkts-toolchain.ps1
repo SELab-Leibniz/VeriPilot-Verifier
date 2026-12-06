@@ -45,7 +45,15 @@ try {
   } elseif ($Phase -eq 'install') {
     & (Join-Path $nodeDir 'node.exe') (Join-Path $toolPath 'ohpm/bin/pm-cli.js') install
   } else {
-    & (Join-Path $toolPath 'bin/hvigorw.bat') test -p module=entry -p coverage=false --no-daemon
+    # The surrounding automation may skip test-result generation under CI.
+    # An explicit public test check needs that report from the local toolchain.
+    $previousCI = [Environment]::GetEnvironmentVariable('CI', 'Process')
+    try {
+      [Environment]::SetEnvironmentVariable('CI', $null, 'Process')
+      & (Join-Path $toolPath 'bin/hvigorw.bat') test -p module=entry -p coverage=false --no-daemon
+    } finally {
+      [Environment]::SetEnvironmentVariable('CI', $previousCI, 'Process')
+    }
   }
   $code = $LASTEXITCODE
 } finally {

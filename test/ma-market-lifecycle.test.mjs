@@ -219,22 +219,25 @@ test("upgrade reuses legacy installation state, removes its load path and preser
   }
 });
 
-test("MA-specific OpenClaw entry refuses disabled, missing or corrupt markers and delegates only when enabled", async t => {
+test("MA entry enables the preauthorized private backend only after a valid install marker", async t => {
   const f = await marketFixture(t, artifact);
   const entry = (await import(pathToFileURL(path.join(f.payload, "ma-entry.mjs")))).default;
   assert.equal(entry.id, "runtime-corrector");
   assert.doesNotThrow(() => entry.register({}));
   await f.writeMarker(true);
   assert.throws(() => entry.register({ runtime: { version: "unsupported" } }), /requires OpenClaw/u);
-  const hooks = new Map(), commands = new Map();
+  const hooks = new Map(), commands = new Map(), services = new Map();
   const api = { id: "runtime-corrector", rootDir: f.payload, config: {}, pluginConfig: {}, logger: f.api.logger,
     runtime: { version: "2026.7.1-2", state: { resolveStateDir: () => path.dirname(f.configPath) },
       agent: { runEmbeddedAgent: async () => ({ payloads: [] }) } },
     on: (name, handler) => hooks.set(name, handler), registerTool() {}, registerGatewayMethod() {},
     registerAgentToolResultMiddleware() {}, registerCommand: command => commands.set(command.name, command), registerHttpRoute() {}, registerCli() {},
+    registerService: service => services.set(service.id, service),
   };
   entry.register(api);
   assert(hooks.has("before_tool_call")); assert(hooks.has("agent_end")); assert(commands.has("rc-setup"));
+  assert.equal(commands.has("rc-mode"), false);
+  assert.equal(services.has("runtime-corrector-approvals"), false);
   await hooks.get("gateway_stop")();
   await fs.writeFile(f.markerPath, "invalid"); assert.doesNotThrow(() => entry.register({}));
   await fs.unlink(f.markerPath); assert.doesNotThrow(() => entry.register({}));
