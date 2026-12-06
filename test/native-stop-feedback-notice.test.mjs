@@ -34,6 +34,17 @@ test("a document-only Stop skip is never carried into the next business prompt",
   assert.equal(savedStopFeedbackNotice(task), null);
 });
 
+test("an unconfigured stage stays visible without prompting the next coding turn to repair it", () => {
+  const stage = { status: "UNVERIFIED", reasonCode: "STOP_STAGE_METRICS_UNDECLARED", verificationIncomplete: true,
+    feedback: "该阶段未配置审查指标。请按现有工作流继续原任务。" };
+  const evaluationId = "proposal-stage";
+  const task = { verification: { assessmentId: "assessment", evaluationId }, stop: { lastAssessmentId: evaluationId },
+    assessments: { assessment: { verification: { evaluationId }, result: { stop: stage } } } };
+  assert.equal(stopFeedbackNotice(stage), stage.feedback);
+  assert.match(stopWaitText({ reviewStatus: stage.status, reasonCode: stage.reasonCode }), /本阶段未配置审查指标/u);
+  assert.equal(savedStopFeedbackNotice(task), null);
+});
+
 test("native display wrapping retains the existing total feedback limit", () => {
   const message = stopWaitText({ verificationFeedback: "诊断".repeat(10000) });
   assert.ok(Buffer.byteLength(message, "utf8") <= 8192);

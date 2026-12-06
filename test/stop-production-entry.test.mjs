@@ -81,6 +81,10 @@ test('proposal review followed by coding runs the complete production Stop under
     assert.equal(proposal.stop.reasonCode, deviationOnly ? 'STOP_NO_REVIEW_SCOPE' : 'STOP_STAGE_METRICS_UNDECLARED');
     if (deviationOnly) assert.deepEqual([proposal.stop.coverage.fullObjectCount, proposal.stop.coverage.selectedObjectCount,
       proposal.stop.coverage.scopeReasonCode], [2, 0, 'NO_APPLICABLE_STAGE_OBJECTS']);
+    else {
+      assert.match(proposal.feedback, /该阶段未配置审查指标（STOP_STAGE_METRICS_UNDECLARED）/u);
+      assert.doesNotMatch(proposal.feedback, /终审未完成/u);
+    }
     assert.equal(proposal.stop.review.stopClassification, 'STAGE_COMPLETE');
     const afterProposal = await store.inspect('session');
     assert.equal(afterProposal.flows[flowId].closedAt, undefined);
