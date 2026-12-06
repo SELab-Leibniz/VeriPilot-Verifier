@@ -1847,7 +1847,7 @@ test('an existing decision cannot pass a requested change with equal outcomes', 
   });
 });
 
-test('a default-only explanation gets rechecked before exempting a requested mode at the original entry', async t => {
+test('a default-only explanation cannot exempt a requested mode at the original entry', async t => {
   const preserved = frameBasis.scenarios[0];
   const scenario = { ...preserved, id: 'E1', entryPoint: { path: 'app.mjs', symbol: 'transform' },
     reviewOrigin: 'ORIGINAL_DIRECT_CALL', compareRequestedOutcome: true };
@@ -1865,7 +1865,7 @@ test('a default-only explanation gets rechecked before exempting a requested mod
       } };
     const defaultCase = { id: preserved.id, disposition: 'CHECKED', reason: 'The default result is unchanged.' };
     await assert.rejects(finish([defaultCase, tentative]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED',
-      message: /Verify the claimed scope exclusion at transform.*same affected input.*submit_review/u });
+      message: /exemption for transform requires an original user or project passage.*same affected input.*submit_review/u });
     const saved = await submit('submit_review', { taskId: item.taskId, verdict: 'DEVIATION', citeIds: [current, original],
       reason: 'Under the active configuration transform still returns the unmodified input. The new helper does not change transform.' });
     assert.equal(saved.saved, true);
@@ -1873,6 +1873,30 @@ test('a default-only explanation gets rechecked before exempting a requested mod
   });
   assert.equal(stop.status, 'DEVIATION');
   assert.equal(handle.result.frameCoverage.items.find(item => item.id === scenario.id).disposition, 'DEVIATION');
+});
+
+test('explicit original authority can exempt a named direct entry from a requested mode', async t => {
+  const scenario = { ...frameBasis.scenarios[0], id: 'E1', entryPoint: { path: 'app.mjs', symbol: 'transform' },
+    reviewOrigin: 'ORIGINAL_DIRECT_CALL', compareRequestedOutcome: true };
+  const f = await frameStopCase(t, {
+    userText: 'Keep transform limited to the default configuration. Use activeTransform for the active configuration.\nReturn the input plus one.',
+    basis: { guidance: [], scenarios: [frameBasis.scenarios[0]], namedEntryChecks: [scenario] },
+  });
+  await fs.writeFile(f.source, 'export const transform = input => input;\nexport const activeTransform = input => input + 1;\n');
+  const { stop, handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const original = await tools.read(tools.task.basisFiles.find(file => path.basename(file).startsWith('user-original-')));
+    const current = await tools.read(f.source);
+    const exemption = { id: scenario.id, disposition: 'CHECKED', reason: 'The original user limited transform to default.',
+      citeIds: [current, original], contractAssessment: { applicability: 'NOT_APPLICABLE',
+        trace: 'The original user assigns the active configuration to activeTransform and explicitly limits transform to default.' } };
+    const defaultCase = { id: 'S1', disposition: 'CHECKED', reason: 'The default result is unchanged.' };
+    await assert.rejects(finish([defaultCase, exemption]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED',
+      message: /Verify the claimed scope exclusion at transform/u });
+    assert.equal((await finish([defaultCase, exemption])).complete, true);
+  });
+  assert.equal(stop.status, 'NO_DEVIATION_FOUND');
+  assert.equal(handle.result.frameCoverage.items.find(item => item.id === scenario.id).disposition, 'CHECKED');
 });
 
 test('a generated plan never certifies that the original entry scenario is out of scope', async t => {
