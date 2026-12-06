@@ -509,7 +509,7 @@ test('Stop and repair retain original entries from an earlier delivered brief of
   const evidence = file => [{ path: file, startLine: 1, endLine: 1 }];
   const check = entryPoint => ({ ...scenario('an original input'), entryPoint, evidence: evidence(entryPoint.path),
     contractCell: 'compatibility_scope' });
-  const sameEntryWithDifferentInput = { ...check(current), given: 'an empty original input' };
+  const sameEntryWithDifferentInput = { ...check(current), kind: 'requirement', given: 'an empty original input' };
   let secondTurn = false;
   const f = await fixture(t, { blocking: true, nativeHooks: true,
     files: { 'app.js': 'export function current() { return true }\n',

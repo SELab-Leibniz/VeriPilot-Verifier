@@ -1649,21 +1649,31 @@ test('a removed source helper needs original user authority and the full current
 
 test('a delivered substitute case requires its frozen setup and original invocation in Stop', async t => {
   const entry = { path: 'app.mjs', symbol: 'transform' };
-  const originalText = 'it("preserves the caller", () => {\n  Provider.read = () => 1;\n  assert.equal(transform(1), 2);\n});\n';
+  const originalText = [
+    'beforeEach(() => {',
+    '  Provider.read = () => 1;',
+    '});',
+    'it("preserves the caller", () => {',
+    '  Provider.read = () => 3;',
+    '  assert.equal(transform(1), 4);',
+    '});',
+  ].join('\n') + '\n';
   const testCase = { path: 'test/app.test.mjs', sha256: sha256(originalText), title: 'preserves the caller',
-    start: 1, end: 4, setupLine: 2, callLine: 3, entry, dependency: 'Provider.read' };
+    start: 4, end: 7, setupLine: 5, callLine: 6, entry, dependency: 'Provider.read' };
   const scenarios = [{ ...frameBasis.scenarios[0], entryPoint: entry }];
   const f = await frameStopCase(t, { basis: { guidance: [], scenarios,
     originalContext: { sources: [{ path: testCase.path, sha256: testCase.sha256 }], dependencySetupCases: [testCase] } },
   checkSources: { [testCase.sha256]: originalText } });
+  await fs.writeFile(f.source, 'export function transform(input) { return input + Provider.read(); }\n');
   const changedTest = path.join(f.projectRoot, 'modified.test.mjs');
-  await fs.writeFile(changedTest, originalText.replace('Provider.read = () => 1;', 'NewProvider.read = () => 1;'));
+  await fs.writeFile(changedTest, originalText.replace('Provider.read = () => 3;', 'NewProvider.read = () => 3;'));
   const { stop, handle } = await f.run(async tools => {
+    assert.match(tools.worker.systemPrompt, /taskStartCase.*5: {3}Provider\.read = \(\) => 3;.*6: {3}assert\.equal\(transform\(1\), 4\)/u);
     const { finish } = await startFrameScan(tools);
     const current = await tools.read(f.source), rewritten = await tools.read(changedTest);
     const stored = path.join(f.projectRoot, '.runtime-correction/requirement-frame', sha256(f.sessionId).slice(0, 24), 'sources', testCase.sha256);
     const expected = { disposition: 'CHECKED', reason: 'The entry keeps the operation result and original setup.',
-      contractAssessment: { applicability: 'APPLICABLE', trace: 'The original numeric input reaches the return directly with its provider.' } };
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'The inline substitute returns 3 and the original numeric input reaches return value 4.' } };
     const first = { ...expected, id: 'S1', citeIds: [current] };
     const substitute = { ...expected, id: 'E1' };
     await assert.rejects(finish([first]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /E1/ });
