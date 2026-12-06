@@ -992,10 +992,14 @@ test('process verification accepts an acknowledged current command result withou
     assert.equal(old.code, 'EXECUTION_PROOF_REQUIRED');
     assert(old.executionSamples.some(sample => sample.resultFile === validation.resultFile));
     assert.equal((await save('M13:tests', await sampleCite(failed))).code, 'EXECUTION_PROOF_REQUIRED');
+    await assert.rejects(submit('submit_review', { taskId: 'M13:tests', verdict: 'PASS',
+      reason: 'The original invocation and result establish the verification.',
+      citations: [{ path: tests.resultFile + ' execution record', start: 1, end: 1 }] }), { code: 'TASK_CITATION_INVALID' });
     assert.equal((await save('M13:validation', await sampleCite(validation))).saved, true);
     assert.equal((await save('M13:tests', await sampleCite(tests), true)).complete, true);
   });
   assert.deepEqual(handle.result.metricObjectJudgements.map(row => row.judgement), ['PASS', 'PASS']);
+  assert.deepEqual(handle.result.citationDiagnostics.events.map(({ action }) => action), ['REPAIR_REQUESTED', 'CORRECTED']);
   await handle.close();
 });
 
