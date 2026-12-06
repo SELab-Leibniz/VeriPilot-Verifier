@@ -13,7 +13,7 @@ import { registerTaskTools } from '../lib/openclaw/task-tools.mjs';
 import { toolText } from '../lib/review-task/source-tools.mjs';
 import { frameCheckFamilies, readStopFrame, readStopRepairFrame, validateProposal } from '../lib/runtime-v2/requirement-frame.mjs';
 import { captureTaskStart, taskChanges } from '../lib/runtime-v2/task-changes.mjs';
-import { ensureTask } from '../lib/runtime-v2/task-store.mjs';
+import { ensureTask, findTask } from '../lib/runtime-v2/task-store.mjs';
 import { atomicWriteJson, sha256 } from '../lib/runtime-v2/utils.mjs';
 import { loadConfig } from '../lib/runtime-corrector.mjs';
 import { correctionFixtureRuntime } from './support/openclaw-project-scope.mjs';
@@ -60,7 +60,7 @@ const deferred = () => {
 
 async function fixture(t, { repository = true, nativeHooks = false, enabled = true, proposers = 1, timeoutMs = 10000, pluginConfig = {},
   archive = true, shadowMode = false, inject = true, locale = 'en', workflowDocument = false, nativePromptBeforePersist = false,
-  blocking, checks = false, stopPolicy = '', files = {}, propose = ordinaryProposal, check = () => ({ checks: [] }), select = selectAll, challenge = () => ({ guidance: [], scenarios: [] }), afterSubmission = async () => {} } = {}) {
+  blocking, projectScopeTaskId, checks = false, stopPolicy = '', files = {}, propose = ordinaryProposal, check = () => ({ checks: [] }), select = selectAll, challenge = () => ({ guidance: [], scenarios: [] }), afterSubmission = async () => {} } = {}) {
   const projectRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'rc-frame-test-')));
   const cfg = path.join(projectRoot, '.runtime-corrector', 'config.yaml');
   const config = () => fs.writeFile(cfg, `version: 2
@@ -140,7 +140,7 @@ reviewers:
   };
   registerTaskTools(api);
   const sharedState = {};
-  const runtime = correctionFixtureRuntime(createOpenClawRuntime)(api, {
+  const runtime = correctionFixtureRuntime(createOpenClawRuntime, projectScopeTaskId)(api, {
     pluginRoot, nativeHooks, sharedState, stopStartCompatibility: async () => null,
     compatibility: async () => ({ emitAgentEvent: event => progress.push(event), markDiagnosticSessionProgress() {} }),
   });
@@ -552,6 +552,48 @@ test('Stop and repair retain original entries from an earlier delivered brief of
   const repair = await readStopRepairFrame({ ...project, task });
   assert.deepEqual([...repair.scenarios, ...repair.entryChecks].map(item => [item.id, item.entryPoint]),
     stop.basis.scenarios.map(item => [item.id, item.entryPoint]));
+});
+
+
+test('Stop and repair keep the first brief bound to an active scope before task state exists', { timeout: 25000 }, async t => {
+  const taskId = 'host-admitted-before-task-state';
+  const source = 'legacy.ts';
+  const testFile = 'test/legacy.test.ts';
+  const entryPoint = { path: source, symbol: 'Legacy.lookup' };
+  let later = false;
+  const f = await fixture(t, {
+    blocking: true, nativeHooks: true, projectScopeTaskId: taskId,
+    files: {
+      [source]: 'export class Legacy {\n  static lookup() { return 1 }\n}\n',
+      [testFile]: "import { Legacy } from '../legacy';\nit('lookup', () => {\n  const result = Legacy.lookup();\n  expect(result).assertEqual(1);\n});\n",
+    },
+    propose: () => later ? ordinaryProposal() : {
+      guidance: [guidance('Legacy.lookup owns the original lookup', .9, [{ path: source, startLine: 2, endLine: 2 }])],
+      scenarios: [],
+    },
+  });
+  const project = { projectRoot: f.projectRoot, sessionId: f.sessionId };
+  assert.equal(await findTask({ ...project, explicitTaskId: taskId }), null);
+  const first = await f.firstRequest();
+  assert.match(first.text, /Legacy\.lookup/u);
+  assert.equal(first.frame.taskId, taskId);
+  assert.equal(await findTask({ ...project, explicitTaskId: taskId }), null);
+
+  const task = await ensureTask({ ...project, explicitTaskId: taskId });
+  assert.equal(await captureTaskStart({ ...project, taskId }), true);
+  later = true;
+  await f.firstRequest('Now apply the correction.');
+  const [receipt] = await f.deliveries();
+  assert.equal(receipt.taskId, taskId);
+  assert(receipt.originalEntries.some(item => item.reviewOrigin === 'ORIGINAL_DIRECT_CALL' && item.entryPoint.symbol === entryPoint.symbol));
+  const final = await readStopFrame({ ...project, taskId, review: true });
+  const entry = final.basis.scenarios.find(item => item.entryPoint?.symbol === entryPoint.symbol);
+  assert.equal(entry?.reviewOrigin, 'ORIGINAL_DIRECT_CALL');
+  assert.deepEqual(entry.entryPoint, entryPoint);
+  const original = final.basis.originalContext.sources.find(item => item.path === testFile);
+  assert.equal(await fs.readFile(original.sourceFile, 'utf8'), await fs.readFile(path.join(f.projectRoot, testFile), 'utf8'));
+  const repair = await readStopRepairFrame({ ...project, task });
+  assert(repair.entryChecks.some(item => item.id === entry.id && item.entryPoint.symbol === entryPoint.symbol));
 });
 
 test('9. disabled never creates the requirement-frame directory', async t => {
