@@ -26,3 +26,32 @@ test('the MA public verifier uses a fresh consistent Hypium report and rejects e
     assert.equal(result.processExit, processExit);
   }
 });
+
+test('public Hypium gives a queued build its execution budget after the lock is granted', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'rc-hypium-lock-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const report = path.join(cwd, 'test_result.txt');
+  const program = [
+    'const fs = require("node:fs");',
+    'setTimeout(() => {',
+    '  console.log("[RC_ARKTS_LOCK] " + JSON.stringify({ phase:"test", waitMs:650 }));',
+    '  setTimeout(() => fs.writeFileSync(process.argv[1], "Tests run: 2, Failure: 0, Error: 0, Pass: 2, Ignore: 0"), Number(process.argv[2]));',
+    '}, 650);',
+  ].join('\n');
+  const verify = (lockWaitMs, executionDelay = 0) => verifyHypiumPublic({ report, cwd, command: process.execPath,
+    args: ['-e', program, report, String(executionDelay)], timeoutMs: 300, lockWaitMs });
+  const old = await verify();
+  assert.equal(old.status, 'INCOMPLETE');
+  assert.equal(old.reason, 'deadline');
+  const stillQueued = await verify(300);
+  assert.equal(stillQueued.status, 'INCOMPLETE');
+  assert.equal(stillQueued.waitingForBuildLock, true);
+  const queuedThenRan = await verify(3000);
+  assert.equal(queuedThenRan.status, 'PASS');
+  assert.equal(queuedThenRan.summary.passed, 2);
+  assert.equal(queuedThenRan.waitingForBuildLock, undefined);
+  const overdue = await verify(3000, 900);
+  assert.equal(overdue.status, 'INCOMPLETE');
+  assert.equal(overdue.reason, 'deadline');
+  assert.equal(overdue.waitingForBuildLock, undefined);
+});
