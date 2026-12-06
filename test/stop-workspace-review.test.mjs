@@ -20,7 +20,7 @@ import { captureTaskStart } from '../lib/runtime-v2/task-changes.mjs';
 import { compileRuntimeV2Config } from '../lib/runtime-v2/config.mjs';
 import { matchesEvidence } from '../lib/runtime-v2/evidence-state.mjs';
 import { handleRuntimeV2Event } from '../lib/runtime-v2/orchestrator.mjs';
-import { FRAME_REVIEW_INSTRUCTIONS, frameReproduction } from '../lib/runtime-v2/requirement-frame.mjs';
+import { FRAME_REVIEW_INSTRUCTIONS, frameEntryChecks, frameReproduction, renderFrameBriefItem } from '../lib/runtime-v2/requirement-frame.mjs';
 import { createStopStartProtocol } from '../lib/openclaw/stop-start-protocol.mjs';
 import { loadPublicToolArgumentsValidator } from '../lib/openclaw/compat-2026.7.1-2.mjs';
 
@@ -1430,6 +1430,57 @@ test('the caller check uses the task-start shared substitute before accepting an
   });
 });
 
+
+test('an original provider is checked against the linked change without the extra read', async t => {
+  const entry = { path: 'app.mjs', symbol: 'refresh' };
+  const originalTest = [
+    'it("refreshes the existing entry", async () => {',
+    '  mockKit.mockFunc(Provider, Provider.read).returns({ value: 0 });',
+    '  await refresh();',
+    '});',
+  ].join('\n');
+  const hash = sha256(originalTest);
+  const found = { entry, path: 'app.test.mjs', sha256: hash, dependency: 'Provider.read',
+    setupLine: 2, callLine: 3, start: 1, end: 4 };
+  const scenario = { id: 'S1', kind: 'requirement', entryPoint: entry, contractCell: 'branch_matrix',
+    quote: 'Refresh the stored value from the provider response.',
+    given: 'Provider.read returns a newer value and Provider.loadDetails is substituted.',
+    when: 'Call refresh with a stale value.',
+    then: 'The provider value replaces the stale one.', evidence: [{ path: 'app.mjs', startLine: 1, endLine: 1 }] };
+  const probe = { guidance: [], scenarios: [scenario],
+    originalContext: { sources: [{ path: found.path, sha256: hash }], dependencySetupCases: [found, { ...found, start: 2 }] } };
+  const entries = frameEntryChecks(probe);
+  assert.deepEqual(entries.map(e => e.existingProviderRequirement?.id), ['S1', undefined]);
+  const noExtraRead = { ...scenario, given: 'Provider.read returns Provider.read.result.' };
+  assert(frameEntryChecks({ ...probe, scenarios: [noExtraRead] }).every(item => !item.existingProviderRequirement));
+  assert.match(renderFrameBriefItem(entries[0], 'en'), /Let only Provider\.read.*second read unavailable/u);
+  const f = await frameStopCase(t, { deviationOnly: false, metricIds: ['M16'], userText: scenario.quote,
+    basis: { ...probe, originalContext: { ...probe.originalContext, dependencySetupCases: [found] } },
+    checkSources: { [hash]: originalTest } });
+  await fs.writeFile(f.source, 'export async function refresh() { return (await Provider.read()).value; }\n');
+  const { handle } = await f.run(async tools => {
+    const submit = (name, args) => submitFrameTool(tools.call, name, args);
+    for (const file of tools.task.basisFiles) await tools.read(file);
+    await submit('set_original_checklist', { items: [] });
+    const scope = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE', completionClaim: true });
+    for (const item of scope.items) await submit('submit_review', { taskId: item.taskId, verdict: 'UNVERIFIED',
+      reason: 'The fixture isolates the frame dispositions.' });
+    const frozen = path.join(f.projectRoot, '.runtime-correction/requirement-frame', sha256(f.sessionId).slice(0, 24), 'sources', hash);
+    const live = await tools.read(f.source), prior = await tools.read(frozen);
+    const requested = { id: 'S1', disposition: 'CHECKED', citeIds: [live], reason: 'Refresh consumes the provider value.',
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'The provider result is returned directly.' } };
+    const existing = { id: 'E1', disposition: 'CHECKED', citeIds: [live, prior], reason: 'The old fixture still returns 0.',
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'Refresh returns the only result.' } };
+    const finish = original => submit('finish_stop_review', frameFinishArgs([requested, original]));
+    await assert.rejects(finish(existing), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /only the original Provider\.read/u });
+    const checked = { ...existing, reason: 'The provider can return a different value while the second read is unavailable.',
+      contractAssessment: { ...existing.contractAssessment, existingProviderResult: 'APPLIED',
+        trace: 'With previous value 1 and Provider.read returning 3, refresh returns 3 with no extra read.' } };
+    assert.equal((await finish(checked)).complete, true);
+  });
+  assert.deepEqual(handle.result.frameCoverage.items.map(row => row.disposition), ['CHECKED', 'CHECKED']);
+});
+
 test('a derived plan cannot bypass the original user rule under the frozen caller substitute', async t => {
   const f = await fixture(t);
   const userText = 'Guest updates must be rejected without saving any local record.';
@@ -1613,7 +1664,7 @@ test('frame Stop must read the named current declaration and cite original autho
     const { finish } = await startFrameScan(tools, { requireFrame: true, expectedFrame: { guidance: [], scenarios: [scenario] } });
     const tool = tools.worker.tools.find(item => item.name === 'finish_stop_review');
     const schema = tool.parameters.properties.frameDispositions.anyOf[0].items.properties.contractAssessment;
-    assert.deepEqual(Object.keys(schema.properties).sort(), ['applicability', 'comparison', 'dependencyEffect', 'trace']);
+    assert.deepEqual(Object.keys(schema.properties).sort(), ['applicability', 'comparison', 'dependencyEffect', 'existingProviderResult', 'trace']);
     assert.deepEqual(schema.required, ['applicability', 'trace']);
     const actual = { id: scenario.id, disposition: 'CHECKED', reason: 'The current original entry returns input plus one.',
       contractAssessment: { applicability: 'APPLICABLE', trace: 'The numeric input reaches the return expression directly.' } };
