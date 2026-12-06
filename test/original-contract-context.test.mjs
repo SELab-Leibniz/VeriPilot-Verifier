@@ -85,10 +85,20 @@ test('existing entry lookup supplies original tests to all later stages without 
   assert.deepEqual(namedEntryChecks([{ ...selectedSibling, statement: 'Call Other.apply instead.' }], [], context), []);
   const duplicate = { ...context.mentionedEntries[0], entryPoint: { path: 'other.js', symbol: 'Other.apply' }, candidateIds: ['P3-G1'] };
   assert.deepEqual(namedEntryChecks([selectedSibling], [], { ...context, mentionedEntries: [...context.mentionedEntries, duplicate] }), []);
-  const brief = describeFrameBrief({ guidance, scenarios: [], namedEntryChecks: checks }, 'en');
+  const compatibility = { ...selectedSibling, contractCell: 'compatibility_scope',
+    statement: 'Keep Gate.apply unchanged in every configuration and move the requested rule to a private caller.' };
+  const unrelated = { ...compatibility, id: 'G3', candidateId: 'P2-G3',
+    statement: 'The preview layout is independent and should stay unchanged.' };
+  const briefGuidance = [...guidance, compatibility, unrelated];
+  const brief = describeFrameBrief({ guidance: briefGuidance, scenarios: [],
+    namedEntryChecks: namedEntryChecks(briefGuidance, [], context) }, 'en');
   assert(brief.paragraphs.has('E1'));
   assert(brief.text.indexOf('Call Gate.apply') < brief.text.indexOf('Gate.apply owns'));
   assert.match(brief.text, /verify the requested result at this same decision entry/u);
+  assert(brief.paragraphs.has(compatibility.id));
+  assert(!brief.text.includes(compatibility.statement));
+  assert.match(brief.text, /Inspect the task-start source at test\/gate.test.js:10-14/u);
+  assert(brief.text.includes(unrelated.statement));
 });
 
 test('a cited original owner and its resolved dependency enter the brief even when their declarations are outside the citation', async t => {

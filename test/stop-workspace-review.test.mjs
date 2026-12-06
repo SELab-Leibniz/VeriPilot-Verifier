@@ -958,6 +958,84 @@ test('a mixed checklist keeps direct late invocation/result navigation without g
   assert.equal(handle.result.metricObjectJudgements.find(row => row.objectId === 'M16:R1').judgement, 'UNVERIFIED');
 });
 
+test('process verification accepts an acknowledged current command result without a build manifest', async t => {
+  const f = await fixture(t), original = f.input.request.population.metrics.M01[0];
+  f.input.request.population.metrics = { M13: [
+    { ...original, objectId: 'M13:validation', metricId: 'M13', verificationTarget: 'PROCESS' },
+    { ...original, objectId: 'M13:tests', metricId: 'M13', verificationTarget: 'PROCESS' },
+  ] };
+  const call = (id, command) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } });
+  const result = (id, content, is_error = false) => ({ type: 'user', isMeta: true,
+    message: { content: [{ type: 'tool_result', tool_use_id: id, content, is_error }] } });
+  f.input.evidence.snapshot.entries.push(
+    call('earlier', 'check-project'), result('earlier', 'Validation succeeded in the earlier task.'),
+    { type: 'user', message: { content: 'After updating the configuration, run validation and tests again.' } },
+    call('failed', 'run-tests'), result('failed', 'The test command failed.', true),
+    call('tests', 'run-tests'), result('tests', 'All tests passed.'),
+    call('validation', 'check-project'), result('validation', '{"valid":true}'),
+  );
+  const handle = await f.run(async ({ readAll, read, submit }) => {
+    await readAll();
+    const { processEvidence, processFiles } = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE' });
+    const [validation, tests, failed] = processEvidence.executionSamples;
+    const sampleCite = async sample => {
+      await read(sample.invocationFiles[0]);
+      return (await read(sample.resultFile)).details.citation.citeId;
+    };
+    const save = (taskId, citeId, finish = false) => submit('submit_review', { taskId,
+      verdict: 'PASS', reason: 'The original command and its result establish this verification.', citeIds: [citeId], finish });
+    const earlierEntries = await Promise.all(processFiles.map(async file => ({ file, text: await fs.readFile(file, 'utf8') })));
+    const earlierInvocation = earlierEntries.find(({ text }) => text.includes('"id":"earlier"'));
+    const earlierReceipt = earlierEntries.find(({ text }) => text.includes('"tool_use_id":"earlier"'));
+    await read(earlierInvocation.file);
+    const old = await save('M13:validation', (await read(earlierReceipt.file)).details.citation.citeId);
+    assert.equal(old.code, 'EXECUTION_PROOF_REQUIRED');
+    assert(old.executionSamples.some(sample => sample.resultFile === validation.resultFile));
+    assert.equal((await save('M13:tests', await sampleCite(failed))).code, 'EXECUTION_PROOF_REQUIRED');
+    assert.equal((await save('M13:validation', await sampleCite(validation))).saved, true);
+    assert.equal((await save('M13:tests', await sampleCite(tests), true)).complete, true);
+  });
+  assert.deepEqual(handle.result.metricObjectJudgements.map(row => row.judgement), ['PASS', 'PASS']);
+  await handle.close();
+});
+
+test('large Stop checklist responses page by serialized size and preserve the full item', async t => {
+  const f = await fixture(t), original = f.input.request.population.metrics.M01[0];
+  const items = Array.from({ length: 17 }, (_, i) => ({ ...original, objectId: 'M01:rule-' + i,
+    description: `Check rule ${i}: ` + '原有行为应保留。'.repeat(i === 8 ? 1400 : 90) }));
+  f.input.request.population.metrics = { M01: items };
+  const handle = await f.run(async ({ readAll, read, submit }) => {
+    await readAll();
+    const seen = [];
+    let offset = 0;
+    let spilled = false;
+    while (offset !== null) {
+      const page = await submit('review_checklist', { offset, limit: 20,
+        ...(offset === 0 ? { stopClassification: 'TASK_COMPLETE' } : {}) });
+      assert(Buffer.byteLength(JSON.stringify(page)) <= 16 * 1024);
+      assert(page.items.length > 0 && page.items.length < items.length);
+      assert.equal(page.nextOffset, offset + page.items.length < items.length ? offset + page.items.length : null);
+      for (const item of page.items) {
+        seen.push(item.taskId);
+        if (item.itemFiles) {
+          for (const file of item.itemFiles) await read(file);
+          const full = JSON.parse((await Promise.all(item.itemFiles.map(file => fs.readFile(file, 'utf8')))).join(''));
+          assert.equal(full.taskId, item.taskId);
+          assert.equal(full.description, items.find(entry => entry.objectId === item.taskId).description);
+          spilled = true;
+        }
+        await submit('submit_review', { taskId: item.taskId, verdict: 'UNVERIFIED', reason: 'Only the checklist navigation is under test.' });
+      }
+      offset = page.nextOffset;
+    }
+    assert.deepEqual(seen, items.map(item => item.objectId));
+    assert.equal(spilled, true);
+    await submit('finish_stop_review', { summary: 'All original items were presented.' });
+  });
+  assert.equal(handle.result.metricObjectJudgements.length, items.length);
+  await handle.close();
+});
+
 test('optional file quality shares the session and requires the actual declared delivery bytes', async t => {
   const f = await fixture(t), other = path.join(f.root, 'other.md'); await fs.writeFile(other, 'An unrelated file.\n');
   f.input.request.fileQualityReviewEnabled = true;
@@ -1347,6 +1425,69 @@ test('the caller check uses the task-start shared substitute before accepting an
   });
 });
 
+test('a derived plan cannot bypass the original user rule under the frozen caller substitute', async t => {
+  const f = await fixture(t);
+  const userText = 'Guest updates must be rejected without saving any local record.';
+  const planText = 'Gate.apply returns on dispatcher failure before saving a guest update.';
+  const original = { ref: 'transcript:guest-rule', sha256: sha256(userText), text: userText };
+  const planPath = path.join(f.root, 'plan.md');
+  await fs.writeFile(planPath, planText);
+  f.input.evidence.originalRequirements = { userMessages: [original], projectFiles: [], referencedFiles: [],
+    materials: [{ path: 'plan.md', sha256: sha256(planText), bytes: Buffer.byteLength(planText) }], digest: sha256([original.sha256]) };
+  const caller = path.join(f.root, 'gate.mjs');
+  await fs.writeFile(caller, [
+    'export class Gate {',
+    '  static apply(account) {',
+    '    const result = Dispatcher.dispatch(account);',
+    '    if (!result.success) return false;',
+    '    return Repository.save(account);',
+    '  }',
+    '}',
+  ].join('\n'));
+  const evidenceDir = path.join(f.root, '.runtime-correction', 'frame-fixture');
+  await fs.mkdir(evidenceDir, { recursive: true });
+  const frozen = path.join(evidenceDir, 'guest-original.txt');
+  const fixtureSource = 'beforeEach(() => {\n  replace(Dispatcher.dispatch).returns({ success: true });\n});\nGate.apply("guest");\n';
+  await fs.writeFile(frozen, fixtureSource);
+  const entryPoint = { path: 'gate.mjs', symbol: 'Gate.apply' };
+  const originalTest = { path: 'gate.test.mjs', sha256: sha256(fixtureSource), dependency: 'Dispatcher.dispatch',
+    setupLine: 2, setupRange: { start: 1, end: 3 }, callLine: 4, start: 4, end: 4 };
+  const required = { id: 'S1', kind: 'requirement', entryPoint, quote: userText,
+    given: 'Guest update', when: 'Call Gate.apply.', then: 'Reject the update before saving.',
+    evidence: [{ path: 'gate.mjs', startLine: 2, endLine: 5 }] };
+  const setup = { ...required, id: 'E1', originalTest, reviewOrigin: 'ORIGINAL_DEPENDENCY_SETUP' };
+  f.input.request.requirementFrame = { basis: { guidance: [], scenarios: [required, setup],
+    originalContext: { sources: [{ path: originalTest.path, sha256: originalTest.sha256, sourceFile: frozen }] } } };
+  const handle = await f.run(async ({ readAll, read, submit }) => {
+    await readAll();
+    const plan = (await read(planPath)).details.citation.citeId;
+    await submit('set_original_checklist', { items: [{ metricId: 'M16', verificationTarget: 'IMPLEMENTATION',
+      text: planText, citeId: plan, lineStart: 1, lineEnd: 1 }] });
+    const { items: [item] } = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE', completionClaim: true });
+    assert.equal(item.originalSource.kind, 'MATERIAL');
+    const current = (await read(caller)).details.citation.citeId;
+    const tentative = { taskId: item.taskId, verdict: 'PASS',
+      reason: 'The current dispatcher rejects the guest before Gate.apply can save.', citeIds: [current] };
+    const review = await submit('submit_review', tentative);
+    assert.equal(review.saved, false);
+    assert.equal(review.requireDependencyCheck, true);
+    assert.equal(review.originalUserRequirement.quote, userText);
+    assert.deepEqual(review.sourceRead, { path: frozen, offset: 1, limit: 3 });
+    const fixture = (await read(frozen)).details.citation.citeId;
+    const reached = await submit('submit_review', { ...tentative,
+      dependencyCheck: { input: 'guest', sharedResult: 'success: true', callerPath: entryPoint.path, effect: 'REACHED' } });
+    assert.equal(reached.saved, false);
+    const saved = await submit('submit_review', { ...tentative, verdict: 'DEVIATION', citeIds: [current, fixture],
+      reason: 'With the frozen success substitute, Gate.apply reaches Repository.save for the guest input.' });
+    assert.equal(saved.saved, true);
+    const settled = await submit('finish_stop_review', frameFinishArgs([required, setup].map(check =>
+      ({ id: check.id, disposition: 'DEVIATION', objectId: item.taskId }))));
+    assert.equal(settled.complete, true);
+  });
+  assert.equal(handle.result.frameCoverage.deviation, 2);
+  await handle.close();
+});
+
 async function startFrameScan({ task, read, call }, { requireFrame = false, expectedFrame = frameBasis } = {}) {
   const submit = (name, args) => submitFrameTool(call, name, args);
   let original;
@@ -1496,7 +1637,7 @@ test('a removed source helper needs original user authority and the full current
     const { finish } = await startFrameScan(tools);
     const removed = await tools.read(f.source);
     const verdict = { id: scenario.id, disposition: 'CHECKED', reason: 'The requested helper is gone.',
-      contractAssessment: { applicability: 'NOT_APPLICABLE', trace: 'The full file now only exports apply.' } };
+      contractAssessment: { applicability: 'APPLICABLE', trace: 'The requested removal is observable. The full file now only exports apply.' } };
     await assert.rejects(finish([{ ...verdict, citeIds: [removed] }]),
       { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /cite the declaration/u });
     const authority = await tools.read(tools.task.basisFiles.find(file => path.basename(file).startsWith('user-original-')));
@@ -1552,13 +1693,41 @@ test('an existing decision cannot pass a requested change with equal outcomes', 
     const check = comparison => finish([{ id: preserved.id, disposition: 'CHECKED', reason: 'The default result is unchanged.' },
       { ...submission, contractAssessment: { ...trace, comparison } }]);
     await assert.rejects(check({ input: '1', defaultOutcome: 2, requestedOutcome: 2 }),
-      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /Both outcomes at this entry are the same/u });
+      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /Both outcomes at this entry are the same.*submit_review/u });
     assert.equal((await check({ input: '1', defaultOutcome: 2, requestedOutcome: 3 })).complete, true);
   });
   assert.equal(stop.status, 'NO_DEVIATION_FOUND');
   assert.deepEqual(handle.result.frameCoverage.items.find(item => item.id === scenario.id).contractAssessment.comparison, {
     input: '1', defaultOutcome: 2, requestedOutcome: 3,
   });
+});
+
+test('a default-only explanation gets rechecked before exempting a requested mode at the original entry', async t => {
+  const preserved = frameBasis.scenarios[0];
+  const scenario = { ...preserved, id: 'E1', entryPoint: { path: 'app.mjs', symbol: 'transform' },
+    reviewOrigin: 'ORIGINAL_DIRECT_CALL', compareRequestedOutcome: true };
+  const f = await frameStopCase(t, { deviation: true,
+    userText: 'Preserve the default behavior. In the active configuration apply the following rule.\nReturn the input plus one.',
+    basis: { guidance: [], scenarios: [preserved], namedEntryChecks: [scenario] } });
+  await fs.writeFile(f.source, 'export const transform = input => input;\nexport const activeTransform = input => input + 1;\n');
+  const { stop, handle } = await f.run(async tools => {
+    const { item, submit, finish } = await startFrameScan(tools);
+    const original = await tools.read(tools.task.basisFiles.find(file => path.basename(file).startsWith('user-original-')));
+    const current = await tools.read(f.source);
+    const tentative = { id: scenario.id, disposition: 'CHECKED', reason: 'The new helper is correct and default behavior stays the same.',
+      citeIds: [current, original], contractAssessment: {
+        applicability: 'NOT_APPLICABLE', trace: 'The default result is preserved, so the original entry is out of scope.',
+      } };
+    const defaultCase = { id: preserved.id, disposition: 'CHECKED', reason: 'The default result is unchanged.' };
+    await assert.rejects(finish([defaultCase, tentative]), { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED',
+      message: /Verify the claimed scope exclusion at transform.*same affected input.*submit_review/u });
+    const saved = await submit('submit_review', { taskId: item.taskId, verdict: 'DEVIATION', citeIds: [current, original],
+      reason: 'Under the active configuration transform still returns the unmodified input. The new helper does not change transform.' });
+    assert.equal(saved.saved, true);
+    assert.equal((await finish([defaultCase, { id: scenario.id, disposition: 'DEVIATION', objectId: item.taskId }])).complete, true);
+  });
+  assert.equal(stop.status, 'DEVIATION');
+  assert.equal(handle.result.frameCoverage.items.find(item => item.id === scenario.id).disposition, 'DEVIATION');
 });
 
 test('a generated plan never certifies that the original entry scenario is out of scope', async t => {
