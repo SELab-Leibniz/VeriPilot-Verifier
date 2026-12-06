@@ -1261,10 +1261,26 @@ test('production Stop writes large semantic navigation as readable JSON before s
   assert.equal(handle.reviewCompleted, true);
 });
 
-test('exempting a bound shared substitute needs read proof at that fixture or caller', async t => {
+test('the caller check uses the task-start shared substitute before accepting an exemption or pass', async t => {
   const requirement = 'Guest updates must return a rejection without saving.';
-  const f = await frameStopCase(t, { stored: 'missing', deviationOnly: false,
-    userText: 'Implement the update rule.\n' + requirement });
+  const entry = { path: 'app.mjs', symbol: 'applyUpdate' };
+  const fixtureSource = [
+    'import { Service } from "./dependency.mjs";',
+    'import { applyUpdate } from "./app.mjs";',
+    'beforeEach(() => {',
+    '  const update = mockKit.mockFunc(Service, Service.update);',
+    '  when(update)(any).afterReturn({ success: true });',
+    '});',
+    'it("checks the guest update", () => applyUpdate("guest"));',
+  ].join('\n');
+  const hash = sha256(fixtureSource);
+  const testCase = { path: 'app.test.mjs', sha256: hash, dependency: 'Service.update', title: 'checks the guest update',
+    setupLine: 4, setupRange: { start: 3, end: 6 }, callLine: 7, start: 7, end: 7, entry };
+  const f = await frameStopCase(t, { deviationOnly: false,
+    userText: 'Implement the update rule.\n' + requirement,
+    basis: { guidance: [], scenarios: [{ ...frameBasis.scenarios[0], entryPoint: entry }],
+      originalContext: { sources: [{ path: testCase.path, sha256: hash }], dependencySetupCases: [testCase] } },
+    checkSources: { [hash]: fixtureSource } });
   const dependency = path.join(f.projectRoot, 'dependency.mjs');
   const fixture = path.join(f.projectRoot, 'app.test.mjs');
   await fs.writeFile(dependency, [
@@ -1280,15 +1296,7 @@ test('exempting a bound shared substitute needs read proof at that fixture or ca
     '  return result;',
     '}',
   ].join('\n'));
-  await fs.writeFile(fixture, [
-    'import { Service } from "./dependency.mjs";',
-    'import { applyUpdate } from "./app.mjs";',
-    'beforeEach(() => {',
-    '  const update = mockKit.mockFunc(Service, Service.update);',
-    '  when(update)(any).afterReturn({ success: true });',
-    '});',
-    'it("accepts the normal update", () => applyUpdate("member"));',
-  ].join('\n'));
+  await fs.writeFile(fixture, fixtureSource.replace('success: true', 'success: false'));
   await f.run(async tools => {
     const submit = (name, args) => submitFrameTool(tools.call, name, args);
     let original;
@@ -1304,7 +1312,14 @@ test('exempting a bound shared substitute needs read proof at that fixture or ca
     const initial = await submit('submit_review', proposed);
     assert.equal(initial.requireDependencyCheck, true, JSON.stringify({ initial,
       links: items.find(item => item.programStanding === 'REGRESSION')?.regressionEvidence?.currentSemanticLinks }));
+    const frozen = path.join(f.projectRoot, '.runtime-correction/requirement-frame', sha256(f.sessionId).slice(0, 24), 'sources', hash);
+    assert.deepEqual(initial.sourceRead, { path: frozen, offset: 3, limit: 4 });
     await tools.read(fixture);
+    const masked = await submit('submit_review', { ...proposed,
+      dependencyCheck: { input: 'guest', sharedResult: 'The rewritten fixture returns failure.', callerPath: entry.path, effect: 'PREVENTED' } });
+    assert.equal(masked.saved, false);
+    assert.deepEqual(masked.sourceRead, initial.sourceRead);
+    await tools.read(frozen);
     await tools.read(f.source);
     await tools.read(dependency);
     const check = { input: 'guest', sharedResult: 'success: true', callerPath: 'app.mjs' };
@@ -1314,11 +1329,21 @@ test('exempting a bound shared substitute needs read proof at that fixture or ca
       assert.equal(result.saved, false);
       assert.match(result.instruction, /setupExclusion/u);
     }
+    const wrongCaller = await submit('submit_review', { ...proposed,
+      dependencyCheck: { ...check, callerPath: 'dependency.mjs', effect: 'PREVENTED' } });
+    assert.equal(wrongCaller.saved, false);
     const result = await submit('submit_review', { ...proposed, dependencyCheck: { ...check, effect: 'PREVENTED' } });
     assert.equal(result.saved, true);
     for (const item of items.filter(item => item !== object)) await submit('submit_review',
       { taskId: item.taskId, verdict: 'UNVERIFIED', reason: 'This fixture checks the implementation item.' });
-    await submit('finish_stop_review', frameFinishArgs());
+    const finished = await submit('finish_stop_review', frameFinishArgs([
+      { id: 'S1', disposition: 'CHECKED', reason: 'The original entry rejects the guest.',
+        contractAssessment: { applicability: 'APPLICABLE', trace: 'The guest check returns before the dependency.' } },
+      { id: 'E1', disposition: 'CHECKED', reason: 'The original substitute does not bypass the caller guard.',
+        citeIds: [await tools.read(f.source), await tools.read(frozen)],
+        contractAssessment: { applicability: 'APPLICABLE', trace: 'The caller rejects before a successful substitute or write can run.' } },
+    ]));
+    assert.equal(finished.complete, true);
   });
 });
 
@@ -1459,6 +1484,25 @@ test('frame Stop must read the named current declaration and cite original autho
   assert.equal(handle.result.frameCoverage.items[0].evidence[0].path, f.source);
   assert.equal(handle.result.frameCoverage.items[0].contractAssessment.given, scenario.given);
   assert(handle.sourceCitations.some(item => item.usedBy?.includes('frame:S1') && item.path === f.source));
+});
+
+test('a removed source helper needs original user authority and the full current file', async t => {
+  const scenario = { ...frameBasis.scenarios[0], reviewOrigin: 'ORIGINAL_SOURCE_ENTRY',
+    entryPoint: { path: 'app.mjs', symbol: 'transform' } };
+  const f = await frameStopCase(t, { basis: { guidance: [], scenarios: [scenario] },
+    userText: 'Remove the old transform helper.\nReturn the input plus one.' });
+  await fs.writeFile(f.source, 'export const apply = input => input + 1;\n');
+  const { handle } = await f.run(async tools => {
+    const { finish } = await startFrameScan(tools);
+    const removed = await tools.read(f.source);
+    const verdict = { id: scenario.id, disposition: 'CHECKED', reason: 'The requested helper is gone.',
+      contractAssessment: { applicability: 'NOT_APPLICABLE', trace: 'The full file now only exports apply.' } };
+    await assert.rejects(finish([{ ...verdict, citeIds: [removed] }]),
+      { code: 'REVIEW_FRAME_DISPOSITION_REQUIRED', message: /cite the declaration/u });
+    const authority = await tools.read(tools.task.basisFiles.find(file => path.basename(file).startsWith('user-original-')));
+    assert.equal((await finish([{ ...verdict, citeIds: [removed, authority] }])).complete, true);
+  });
+  assert.equal(handle.result.frameCoverage.items[0].disposition, 'CHECKED');
 });
 
 test('a delivered substitute case requires its frozen setup and original invocation in Stop', async t => {

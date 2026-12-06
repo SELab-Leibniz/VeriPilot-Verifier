@@ -211,6 +211,43 @@ test('complete review runs original regression before the first model scope and 
   assert.equal(await fs.readFile(path.join(f.root, 'test/settings.test.mjs'), 'utf8'), TESTS);
 });
 
+test('a putative pass on a restored failure gets the reached assertion before final review', async t => {
+  const title = 'should set minLengthIndex to default when policy minLength not in options';
+  const line = TESTS.split('\n').findIndex(text => text.includes(OLD_FALLBACK)) + 1;
+  const failure = { id: 'entry::SettingsViewModel::' + title, title,
+    observedFailureLocations: [{ path: 'test/settings.test.mjs', line }] };
+  const inventory = 'RC_REGRESSION_INVENTORY ' + JSON.stringify({ complete: true, failures: [failure] });
+  const runner = CHECK.replace("console.log('# fail ' + failed);",
+    "console.log('# fail ' + failed);\nif (failed === 1) console.log(" + JSON.stringify(inventory) + ");");
+  const { result } = await regressionStop(t, { deviationOnly: false,
+    regressionCheck: { enabled: true, command: [process.execPath, 'tools/arkts-regression-check.mjs', '--original-tests'] },
+    mutateProject: root => fs.writeFile(path.join(root, 'tools/arkts-regression-check.mjs'), runner),
+    afterStart: async () => {},
+    script: async ({ standing, checklist, submit, cite }) => {
+      const current = await cite('src/settings.mjs');
+      for (const item of checklist.items) if (item.taskId !== standing.taskId)
+        await submit('submit_review', { taskId: item.taskId, verdict: 'UNVERIFIED', reason: 'Only the retained fallback is under test.' });
+      const tentative = { taskId: standing.taskId, verdict: 'PASS', citeIds: [current],
+        reason: 'The requested option can be selected.' };
+      const challenge = await submit('submit_review', tentative);
+      assert.equal(challenge.saved, false);
+      assert.equal(challenge.itemId, standing.taskId);
+      assert.deepEqual(challenge.originalPublicFailures.map(item => ({
+        id: item.id, line: item.assertion.line, expectation: item.assertion.expectation.trim(),
+      })), [{ id: failure.id, line, expectation: OLD_FALLBACK }]);
+      const [reached] = challenge.originalPublicFailures;
+      const original = await cite(reached.originalCase);
+      const saved = await submit('submit_review', { taskId: standing.taskId, verdict: 'DEVIATION',
+        citeIds: [current, original], reason: 'The unsupported input reaches index -1. The request only adds the supported option and keeps the earlier fallback.' });
+      assert.equal(saved.saved, true);
+      return { regressionCheck: { status: 'REVIEWED', reason: 'The original fallback regressed.',
+        cases: [{ id: failure.id, verdict: 'REGRESSION', objectId: standing.taskId, reason: 'The original assertion still applies.' }] } };
+    } });
+  assert.equal(result.stop.review.regressionCheck.cases[0].verdict, 'REGRESSION');
+  assert(result.stop.review.metricObjectJudgements.some(item => item.judgement === 'DEVIATION'));
+  assert.match(result.stop.feedback, /DEVIATION M16:standing-/u);
+});
+
 test('a direct regression receipt is available for a short original without acceptance annexes', async t => {
   const { result } = await regressionStop(t, {
     regressionCheck: { enabled: true, command: [process.execPath, 'tools/check.mjs'], maxOutputBytes: 2048 },

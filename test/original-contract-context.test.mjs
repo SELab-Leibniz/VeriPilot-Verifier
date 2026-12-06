@@ -190,7 +190,8 @@ test('original suite setup stays bound to its caller even when selection keeps o
   const graph = await buildSemanticGraph(tree, { snapshotPaths: files.keys(), budgetMs: 5000 });
   const candidates = [
     { id: 'P1-G1', type: 'guidance', contractCell: 'owner_signature',
-      statement: 'Provider.lookup owns the result.', evidence: [{ path: 'provider.ts', startLine: 2, endLine: 2 }] },
+      statement: 'Provider.lookup owns the result. Gate.apply should rely solely on Provider.lookup.',
+      evidence: [{ path: 'provider.ts', startLine: 2, endLine: 2 }] },
     { id: 'P2-G1', type: 'guidance', contractCell: 'transport_integration',
       statement: 'Gate.apply calls the provider.', evidence: [{ path: caller.path, startLine: 4, endLine: 4 }] },
   ];
@@ -206,5 +207,9 @@ test('original suite setup stays bound to its caller even when selection keeps o
   assert.equal(check.originalTest.setupLine, 5);
   assert.equal(check.originalTest.callLine, 9);
   assert.deepEqual(check.originalTest.setupRange, { start: 4, end: 6 });
-  assert(describeFrameBrief(frame, 'en').paragraphs.has(check.id));
+  const brief = describeFrameBrief(frame, 'en');
+  assert(brief.paragraphs.has(check.id));
+  assert.match(brief.text, /Task-start suite setup at lines 4-6/u);
+  assert.match(brief.text, /5:     replace\(Provider\.lookup\)\.returns\(true\);/u);
+  assert.doesNotMatch(brief.text, /should rely solely/u);
 });
