@@ -28,9 +28,8 @@ async function exerciseNativeReviewer(root, hostRoot, scenario) {
   await fs.writeFile(path.join(projectRoot, 'deliverable.md'), 'Ready\n');
 
   // Load the MA package through the actual plugin loader in a fresh host profile.
-  const { directory } = await buildMAPackage({ sourceRoot, outputRoot: path.join(root, 'build') });
-  const pluginRoot = path.join(directory, 'payload', 'runtime-corrector');
-  await fs.writeFile(path.join(directory, 'install-complete.json'), JSON.stringify({ enabled: true }));
+  const { directory: pluginRoot } = await buildMAPackage({ sourceRoot, outputRoot: path.join(root, 'build') });
+  await fs.writeFile(path.join(pluginRoot, 'install-complete.json'), JSON.stringify({ enabled: true }));
   const host = relative => import(pathToFileURL(path.join(hostRoot, relative)).href);
   const plugin = relative => import(pathToFileURL(path.join(pluginRoot, relative)).href);
   process.argv[1] = path.join(hostRoot, 'openclaw.mjs');

@@ -8,8 +8,27 @@ import { ensureTask, taskDirectory } from '../lib/runtime-v2/task-store.mjs';
 import { sha256 } from '../lib/runtime-v2/utils.mjs';
 import { IMPL_REVIEW_SCHEMA } from '../lib/runtime-v2/impl-review.mjs';
 import { isInternalExecution } from '../lib/openclaw/internal-context.mjs';
-import { withNativeTaskToolPolicy } from '../lib/openclaw/native-config.mjs';
+import { withNativeEvidenceToolBudget, withNativeTaskToolPolicy } from '../lib/openclaw/native-config.mjs';
 import { createOpenClawReviewerFactory as createProductionFactory } from '../lib/openclaw/reviewer.mjs';
+
+test('native evidence uses the host automatic result ceiling without changing the business profile', () => {
+  const config = { agents: {
+    defaults: { contextLimits: { toolResultMaxChars: 1400, contextWindowTokens: 128000 } },
+    list: [
+      { id: 'main', contextLimits: { toolResultMaxChars: 1000, contextWindowTokens: 204800 } },
+      { id: 'other', contextLimits: { toolResultMaxChars: 1200 } },
+    ],
+  } };
+  const privateConfig = withNativeEvidenceToolBudget(config, 'main');
+  assert.deepEqual(privateConfig.agents.defaults.contextLimits, { contextWindowTokens: 128000 });
+  assert.deepEqual(privateConfig.agents.list[0].contextLimits, { contextWindowTokens: 204800 });
+  assert.equal(privateConfig.agents.list[1].contextLimits.toolResultMaxChars, 1200);
+  assert.equal(config.agents.defaults.contextLimits.toolResultMaxChars, 1400);
+  assert.equal(config.agents.list[0].contextLimits.toolResultMaxChars, 1000);
+
+  const adequate = { agents: { defaults: { contextLimits: { toolResultMaxChars: 64000 } } } };
+  assert.equal(withNativeEvidenceToolBudget(adequate, 'main'), adequate);
+});
 
 test('production native Stop rejects every retired model scope before launching or copying files', async t => {
   const f = await fixture(t); let calls = 0;

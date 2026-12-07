@@ -52,11 +52,13 @@ test('saved valid findings survive an interrupted worker as partial results with
 });
 
 test('large original pages and more than 64 reads have no RC context-budget stop', async t => {
-  const f = await stopProtocolFixture(t, 'findings', { text: ('Original source evidence '.repeat(40) + '\n').repeat(44) });
+  const lines = Array.from({ length: 140 }, (_, index) => `${index + 1}. ${'Original source evidence '.repeat(40)}\n`);
+  const f = await stopProtocolFixture(t, 'findings', { text: lines.join('') });
   const handle = await f.run(async ({ readAll, read, submit }) => {
     await readAll();
-    for (let i = 0; i < 70; i++) {
-      const page = await read('project/spec.md'); assert(Buffer.byteLength(JSON.stringify(page)) > 32768);
+    for (let offset = 1; offset <= 70; offset++) {
+      const page = await read('project/spec.md', { offset });
+      assert(Buffer.byteLength(JSON.stringify(page)) > 32768);
     }
     await submit('finish_findings', { batchIds: [], summary: 'Limited check finished without confirmed deviation.' });
   });

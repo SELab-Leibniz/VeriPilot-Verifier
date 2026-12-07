@@ -162,7 +162,9 @@
   "openclaw": [
     "lib/claude-executable.mjs",
     "lib/openclaw/claude-reviewer-agent.mjs",
+    "lib/openclaw/headless-agent-transport.mjs",
     "lib/openclaw/headless-review-tools.mjs",
+    "lib/openclaw/opencode-reviewer-agent.mjs",
     "lib/openclaw/compat-2026.10.3.mjs",
     "lib/openclaw/control-entry.mjs",
     "lib/openclaw/control-service.mjs",

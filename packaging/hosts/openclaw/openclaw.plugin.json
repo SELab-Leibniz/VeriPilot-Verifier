@@ -75,13 +75,13 @@
         "properties": {
           "backend": {
             "type": "string",
-            "enum": ["claude-code", "native"],
+            "enum": ["claude-code", "native", "opencode"],
             "description": "Execution backend for RC private Agents. The MA market package defaults to Claude Code; the OpenClaw package defaults to native."
           },
           "model": {
             "type": "string",
             "minLength": 1,
-            "description": "Optional Claude Code model override for RC private Agents."
+            "description": "Optional backend model. Claude Code accepts a CLI model, and OpenCode accepts a configured MA provider/model."
           }
         }
       },

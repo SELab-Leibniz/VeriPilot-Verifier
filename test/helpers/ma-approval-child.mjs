@@ -31,8 +31,13 @@ router.bind({ agentId: 'main', sessionId: 'private', sessionKey: 'agent:main:run
   parentSessionKey: 'agent:main:user', deadlineAt: Date.now() + 15000, signal: controller.signal, toolNames: ['source_read'] });
 const relay = await startApprovalRelay({ router, adapter });
 try {
-  const event = { toolName: 'source_read', params: { path: 'docs/testing/DEVICE_TEST_FRAMEWORK.md', limit: 60 } };
   const context = { sessionKey: 'agent:main:runtime-corrector:private', runId: 'private-run', sessionId: 'private' };
+  const normalRead = { toolName: 'source_read', params: { path: 'docs/testing/DEVICE_TEST_FRAMEWORK.md', limit: 60 } };
+  assert.equal(await audit.before_tool_call(normalRead, context), undefined);
+  assert.equal(confirmations.length, 0);
+  // Exercise the installed host's confirmation path using only an inert path.
+  // The audit hook classifies the request without any file access.
+  const event = { toolName: 'source_read', params: { path: 'fixtures/.env', limit: 60 } };
   const first = await audit.before_tool_call(event, context);
   assert.equal(first, undefined); assert.equal(confirmations.length, 1);
   assert.equal(confirmations[0].sessionKey, 'agent:main:user');

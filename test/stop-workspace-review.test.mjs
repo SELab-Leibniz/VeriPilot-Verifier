@@ -132,6 +132,34 @@ test('program scope verification runs between native calls and resumes the same 
   assert.equal(handle.result.metricObjectJudgements[0].judgement, 'PASS');
 });
 
+test('workspace scope sees the host completion report before reviewing a planning stage', async t => {
+  const f = await fixture(t);
+  const finalReply = 'The proposal and design are complete. The next workflow phase implements the pending tasks.';
+  const text = 'The proposal contains the design. The following stage implements the changes.';
+  const original = { ref: 'transcript:U1', text, sha256: sha256(text) };
+  f.input.evidence.originalRequirements = { userMessages: [original], projectFiles: [], materials: [],
+    referencedFiles: [], digest: sha256([original.sha256]) };
+  delete f.input.request.groundTruthPath;
+  f.input.request.hook.lastAssistantMessage = finalReply;
+  f.input.request.workflowStages = ['proposal'];
+  f.input.request.workflowArtifacts = [{ stage: 'proposal', metrics: [] }];
+  const handle = await f.run(async ({ brief, submit }) => {
+    assert.equal(brief.task.completionReport?.text, finalReply);
+    await assert.rejects(submit('review_scope', { stopClassification: 'TASK_COMPLETE',
+      completionClaim: true, summary: 'A whole-task review still requires the original basis.' }),
+    { code: 'TASK_BASIS_UNREAD' });
+    const receipt = await submit('review_scope', { stopClassification: 'STAGE_COMPLETE',
+      stage: 'proposal', completionClaim: true, summary: 'The report closes the planning stage.' });
+    assert.equal(receipt.items, 0);
+    assert.equal(receipt.next, 'finish_stop_review');
+    await submit('finish_stop_review', { summary: 'The planning stage has no configured metrics.' });
+  });
+  assert.equal(handle.result.stopClassification, 'STAGE_COMPLETE');
+  assert.equal(handle.result.stage, 'proposal');
+  assert.deepEqual(handle.result.metricObjectJudgements, []);
+  await handle.close();
+});
+
 test('cancelling after scope handoff cannot launch its program verification', async t => {
   const f = await fixture(t), abort = new AbortController();
   f.input.abortSignal = abort.signal;
@@ -940,17 +968,18 @@ test('a mixed checklist keeps direct late invocation/result navigation without g
   const handle = await f.run(async ({ readAll, read, submit }) => {
     await readAll(); const checklist = await submit('review_checklist', { stopClassification: 'TASK_COMPLETE' });
     assert.equal(checklist.total, 2);
+    assert.deepEqual(checklist.items.map(item => item.taskId), ['M16:R1', 'M12:R1']);
     assert.notEqual(checklist.processNavigationOmitted, true);
     assert.equal(checklist.processEvidence.executionResultFileCount, 1);
+    assert.match(checklist.processEvidence.instruction, /search processDirectory with source_grep/u);
     const sample = checklist.processEvidence.executionSamples[0];
     assert(!checklist.processFiles.includes(sample.resultFile), 'The execution lies beyond the first navigation page.');
     assert.equal(sample.invocationFileCount, 1); assert.equal(sample.invocationFiles.length, 1);
     const save = citeIds => submit('submit_review', { taskId: 'M12:R1', verdict: 'PASS', reason: 'The matching original invocation and successful result were read.', citeIds, finish: true });
 
+    await submit('submit_review', { taskId: 'M16:R1', verdict: 'UNVERIFIED', reason: 'Current implementation evidence is missing.', citeIds: [] });
     const result = await read(sample.resultFile);
-
     await read(sample.invocationFiles[0]);
-    await submit('submit_review', { taskId: 'M16:R1', verdict: 'UNVERIFIED', reason: 'Current implementation has not been reviewed yet.', citeIds: [] });
     await save([result.details.citation.citeId]);
   });
   assert.equal(f.calls.length, 1);

@@ -30,7 +30,7 @@ async function scratch(t, beforeRemove) {
   return root;
 }
 
-async function fixture(t, { runner, signal, options } = {}) {
+async function fixture(t, { runner, signal, options, role = 'ground-truth-extractor' } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'rc-owned-settlement-')));
   const taskId = 'offline-settlement-task', calls = [], closes = [], cleanup = [];
   const nativeRunner = async params => {
@@ -41,7 +41,7 @@ async function fixture(t, { runner, signal, options } = {}) {
   };
   nativeRunner.close = async (...args) => { closes.push(args); };
   const session = await createNativeTaskSession({ projectRoot: root, taskId,
-    role: 'ground-truth-extractor', request: {}, reviewer: { timeoutMs: 20000 }, abortSignal: signal }, {
+    role, request: {}, reviewer: { timeoutMs: 20000 }, abortSignal: signal }, {
     api: { runtime: { version: '2026.7.1-2', agent: {} } }, nativeRunner, selection, options,
   });
   t.after(async () => {
@@ -66,6 +66,35 @@ function interceptSettlement(t, f, callback) {
     return rename(source, target);
   });
 }
+
+test('native Stop recovers a masked overflow only for the latest error from its own invocation', async t => {
+  const error = "400 This model's maximum context length is 128000 tokens. Prompt is too long.";
+  const generic = { payloads: [], meta: { error: { kind: 'incomplete_turn', message: "Agent couldn't generate a response." } } };
+  const events = [];
+  let calls = 0;
+  const f = await fixture(t, { role: 'stop-reviewer', runner(params) {
+    calls++;
+    params.onAgentEvent({ stream: 'lifecycle', data: { phase: 'start' } });
+    if (calls > 1) {
+      params.onAgentEvent({ runId: 'other-run', stream: 'lifecycle', data: { phase: 'error', error } });
+      return generic;
+    }
+    params.onAgentEvent({ stream: 'lifecycle', data: { phase: 'error', error } });
+    params.onAgentEvent({ stream: 'compaction', data: { phase: 'end' } });
+    return generic;
+  } });
+  const worker = { ...f.worker, isComplete: () => false, onAgentEvent: event => events.push(event) };
+  let overflow;
+  await assert.rejects(f.session.run(worker), failure => {
+    overflow = failure;
+    return failure.nativeFailure.hostContextOverflow === true && failure.nativeFailure.reason === error;
+  });
+  assert.equal(await f.session.reopenAfterContextOverflow(overflow), true);
+  await assert.rejects(f.session.run(worker), failure => failure.code === 'REVIEWER_RUN_FAILED'
+    && failure.nativeFailure.hostContextOverflow === undefined);
+  assert.notEqual(f.calls[0].sessionId, f.calls[1].sessionId);
+  assert.equal(events.filter(event => event.stream === 'compaction').length, 1);
+});
 
 test('owned settlement rejects an empty dispatch set even if another session is SETTLED', async t => {
   const f = await fixture(t);
