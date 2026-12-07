@@ -40,6 +40,34 @@ reason. REGRESSION must link a saved evidence-backed deviation. Missing
 decisions remain unresolved. Isolation shares the original regression budget,
 cancellation and deadline; it does not get a new review window.
 
+## Test differential
+
+Set `stopCorrection.regressionCheck.testDifferential.enabled: true` in the
+project configuration to check the detection ability of changed public tests.
+The default is off. The ordinary regression command and its public baseline
+still apply. The comparison shares the command timeout and Stop deadline.
+
+For the Hypium runner, set `RC_STOP_TEST_DIFFERENTIAL` in the MA gateway
+environment to an absolute JSON file outside the project. The host supplies
+`version: 1`, `runner: "arkts-hypium"`, `projectRoot`, `sourceDigest` from the
+Stop transcript's original user inputs, `baselineSha256` of the configured
+baseline, a `witnessCommit` available in the project Git object store, and
+`cases` containing an exact public `id`, `testPath`, and `expectation`. Register
+only cases whose behavior the task must preserve. Qualify each registered
+case by checking that the task-start test passes on the known good reference
+and fails on the fixed witness for the expected reason. The configured
+`arkts-regression-check.mjs` receives the comparison request from RC. Include
+the public build inputs in the witness tree, including required ignored assets.
+
+On a task-level Stop, the runner compares the frozen task-start tests with the
+current tests on the same witness. A previously failing case that passes or is
+confirmed absent or ignored is a correction finding. An incomplete run, an
+unaligned case, or an unavailable control is recorded as `UNVERIFIED` for the
+comparison. The other Stop checks continue. A finding is sent through the
+ordinary same-session repair flow. The next Stop rechecks it against the same
+witness, including when the test has been restored to the original bytes. A
+current recheck that reproduces the original failure closes the saved finding.
+
 ## Mechanical citations and reports
 
 Only a deviation requires evidence attachments. PASS, NO_DEVIATION_FOUND,

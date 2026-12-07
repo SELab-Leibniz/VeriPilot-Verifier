@@ -482,6 +482,14 @@
               "minLength": 1,
               "description": "Immutable task-start test evidence JSON with completeRuntime and statuses by exact test ID."
             },
+            "testDifferential": {
+              "type": "object",
+              "description": "Check selected preserved public tests against a host-registered defective implementation when the relevant tests change.",
+              "properties": {
+                "enabled": { "type": "boolean", "default": false }
+              },
+              "additionalProperties": false
+            },
             "isolationCommand": {
               "type": ["array", "string"],
               "minItems": 1,

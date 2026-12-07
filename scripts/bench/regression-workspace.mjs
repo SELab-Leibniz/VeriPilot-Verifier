@@ -3,10 +3,28 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 
 const generated = new Set(['.git', '.hvigor', '.test', 'oh_modules', 'node_modules', '.runtime-correction', '.runtime-corrector']);
 const run = promisify(execFile);
 const suiteRoot = /(?:^|\/)src\/test(?=\/|$)/u;
+const exactCommit = /^[a-f0-9]{40}$/u;
+
+function testRoots(list) {
+  return [...new Set(list.split('\0').flatMap(file => {
+    const match = suiteRoot.exec(file);
+    return match ? [file.slice(0, match.index + match[0].length)] : [];
+  }))];
+}
+
+async function archiveTree({ revision, destination, paths, gitOptions }) {
+  const archive = `${destination}.tar`;
+  try {
+    await run('git', ['--literal-pathspecs', 'archive', '--format=tar', `--output=${archive}`, revision,
+      ...(paths ? ['--', ...paths] : [])], gitOptions);
+    await run('tar', ['-xf', archive, '-C', destination], { ...gitOptions, cwd: destination });
+  } finally { await fs.rm(archive, { force: true }); }
+}
 
 // Edit exact registrations only in a disposable task-start public test tree.
 export async function installRegressionCaseExclusions(workspace, exclusions) {
@@ -78,15 +96,12 @@ export async function prepareRegressionWorkspace(project, { originalTestCommit, 
   if (preparedDependencies && !(await fs.stat(path.join(source, 'oh_modules'))).isDirectory())
     throw new Error('Prepared public oh_modules is unavailable.');
   const options = { cwd: source, windowsHide: true, signal, maxBuffer: 8 * 1024 * 1024 };
-  let testRoots = [];
+  let originalRoots = [];
   if (originalTestCommit !== undefined) {
-    if (!/^[a-f0-9]{40}$/u.test(originalTestCommit)) throw new Error('Original tests require the exact baseline commit.');
+    if (!exactCommit.test(originalTestCommit)) throw new Error('Original tests require the exact baseline commit.');
     const { stdout } = await run('git', ['ls-tree', '-r', '--full-tree', '--name-only', '-z', originalTestCommit], options);
-    testRoots = [...new Set(stdout.split('\0').flatMap(file => {
-      const match = suiteRoot.exec(file);
-      return match ? [file.slice(0, match.index + match[0].length)] : [];
-    }))];
-    if (!testRoots.length) throw new Error('The original commit has no public ArkTS unit test directories.');
+    originalRoots = testRoots(stdout);
+    if (!originalRoots.length) throw new Error('The original commit has no public ArkTS unit test directories.');
   }
   const workspace = await fs.mkdtemp(path.join(path.dirname(source), 'rc-regression-'));
   await fs.cp(source, workspace, { recursive: true, dereference: true,
@@ -96,15 +111,76 @@ export async function prepareRegressionWorkspace(project, { originalTestCommit, 
       return (!generated.has(name) || preparedDependencies && name === 'oh_modules')
         && (!originalTestCommit || !suiteRoot.test(path.relative(source, file).replaceAll('\\', '/')));
     } });
-  if (originalTestCommit) {
-    const archive = `${workspace}.tar`;
-    try {
-      await run('git', ['--literal-pathspecs', 'archive', '--format=tar', `--output=${archive}`, originalTestCommit, '--', ...testRoots], options);
-      await run('tar', ['-xf', archive, '-C', workspace], options);
-    } finally { await fs.rm(archive, { force: true }); }
-  }
+  if (originalTestCommit) await archiveTree({ revision: originalTestCommit, destination: workspace, paths: originalRoots, gitOptions: options });
   await fs.writeFile(workspace + '.json', JSON.stringify({ source, workspace, createdAt: new Date().toISOString(),
-    ...(originalTestCommit ? { originalTestCommit, testRoots } : {}),
+    ...(originalTestCommit ? { originalTestCommit, testRoots: originalRoots } : {}),
     purpose: 'Public local tests; toolchain outputs are isolated from the Stop evidence tree.' }, null, 2));
   return workspace;
+}
+
+async function suiteDigest(root, roots) {
+  const entries = [];
+  async function visit(relative) {
+    const file = path.join(root, relative), stat = await fs.lstat(file);
+    if (stat.isDirectory()) {
+      for (const name of (await fs.readdir(file)).sort()) await visit(`${relative}/${name}`);
+      return;
+    }
+    if (!stat.isFile()) throw new Error('Test inputs must be regular files.');
+    entries.push([relative, createHash('sha256').update(await fs.readFile(file)).digest('hex')]);
+  }
+  for (const relative of [...roots].sort()) await visit(relative);
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
+// Use the same workspace path, witness tree and dependency snapshot for both
+// trials. Generated output from the first run cannot enter the second trial.
+export async function compareRegressionWorkspaces(project, { baselineCommit, witnessCommit, cases, preparedDependencies, signal }, trial) {
+  if (!exactCommit.test(baselineCommit) || !exactCommit.test(witnessCommit)) throw new Error('The control requires exact commits.');
+  const source = await fs.realpath(project);
+  const gitOptions = { cwd: source, encoding: 'utf8', windowsHide: true, signal, maxBuffer: 8 * 1024 * 1024 };
+  const git = async args => (await run('git', ['--no-optional-locks', ...args], gitOptions)).stdout;
+  if ((await git(['rev-parse', '--show-prefix'])).trim()) throw new Error('The control must be registered at the repository root.');
+  const tracked = ref => git(['ls-tree', '-r', '--full-tree', '--name-only', '-z', ref]);
+  const [originalFiles, witnessFiles, currentFiles] = await Promise.all([tracked(baselineCommit), tracked(witnessCommit),
+    git(['ls-files', '--cached', '--others', '--exclude-standard', '-z'])]);
+  const originalPaths = new Set(originalFiles.split('\0'));
+  if (cases.some(item => !originalPaths.has(item.testPath) || !suiteRoot.test(item.testPath))) throw new Error('A registered case lacks an original test file.');
+  const originalRoots = testRoots(originalFiles), currentRoots = [];
+  for (const relative of testRoots(currentFiles)) {
+    const state = await fs.lstat(path.join(source, relative)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (!state) continue;
+    if (!state.isDirectory()) throw new Error('A current public suite root is not a directory.');
+    currentRoots.push(relative);
+  }
+
+  const scratch = await fs.mkdtemp(path.join(path.dirname(source), 'rc-diff-'));
+  const common = path.join(scratch, 'base'), oldTests = path.join(scratch, 'original');
+  const newTests = path.join(scratch, 'current'), workspace = path.join(scratch, 'work');
+  const overlay = async (from, to, roots) => {
+    for (const relative of roots) await fs.cp(path.join(from, relative), path.join(to, relative), { recursive: true });
+  };
+  try {
+    await fs.mkdir(common);
+    await fs.mkdir(oldTests);
+    await archiveTree({ revision: witnessCommit, destination: common, gitOptions });
+    for (const relative of testRoots(witnessFiles)) await fs.rm(path.join(common, relative), { recursive: true, force: true });
+    if (preparedDependencies) await fs.cp(path.join(source, 'oh_modules'), path.join(common, 'oh_modules'), { recursive: true, dereference: true });
+    await archiveTree({ revision: baselineCommit, destination: oldTests, paths: originalRoots, gitOptions });
+    const currentDigest = await suiteDigest(source, currentRoots);
+    await overlay(source, newTests, currentRoots);
+    if (await suiteDigest(newTests, currentRoots) !== currentDigest) throw new Error('Current test inputs changed during capture.');
+    const originalDigest = await suiteDigest(oldTests, originalRoots);
+
+    const execute = async (tests, roots) => {
+      signal?.throwIfAborted();
+      await fs.cp(common, workspace, { recursive: true });
+      await overlay(tests, workspace, roots);
+      try { return await trial(workspace); }
+      finally { await fs.rm(workspace, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+    };
+    const original = await execute(oldTests, originalRoots);
+    const current = original.complete ? await execute(newTests, currentRoots) : { complete: false, cases: [], reason: 'ORIGINAL_SUITE_INCOMPLETE' };
+    return { original, current, originalDigest, currentDigest, testInputsUnchanged: originalDigest === currentDigest };
+  } finally { await fs.rm(scratch, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
 }
