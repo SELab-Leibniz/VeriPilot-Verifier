@@ -78,6 +78,12 @@
             "enum": ["claude-code", "native", "opencode"],
             "description": "Execution backend for RC private Agents. The MA market package defaults to Claude Code; the OpenClaw package defaults to native."
           },
+          "transport": {
+            "type": "string",
+            "enum": ["direct", "acpx"],
+            "default": "direct",
+            "description": "OpenCode private review transport. ACPX uses the MatrixAssistant bundle on Windows."
+          },
           "model": {
             "type": "string",
             "minLength": 1,

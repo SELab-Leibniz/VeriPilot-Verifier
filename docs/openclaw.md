@@ -65,7 +65,11 @@ MatrixAssistant 内置的 OpenClaw 2026.7.1-2 使用公开 harness 取消接口�
 - `claude-code` 使用 Claude Code 无头模式，读取 Gateway 运行账户的登录和模型配置。`privateAgent.model` 可指定默认模型，项目角色可用 `claude-code/<model>` 覆盖。
 - `opencode` 使用 OpenCode 2.x 的无头 ACP。`privateAgent.model`、`reviewerModel` 或项目角色的 `model` 可选宿主配置的 `provider/model`。网关使用所选供应商的端点、模型和凭据创建隔离的 OpenCode 会话。支持 `openai-completions` 和 `anthropic-messages`。可设 `RUNTIME_CORRECTOR_OPENCODE_EXECUTABLE` 为原生可执行文件路径。
 
+在 Windows 上，OpenCode 可通过 `privateAgent.transport: "acpx"` 调用 MA 随包附带的 ACPX。省略时使用 `direct`。Gateway 无法定位 MA 安装目录时，可设置 `RUNTIME_CORRECTOR_ACPX_CLI` 为随包 `dist/cli.js` 的绝对路径。切换入口从新的 RC 私审会话生效。
+
 两个无头后端共用 RC 的项目读取、检索和专用工具清单及预授权，并核对宿主禁用项、工具调用归属和收到的证据。配置错误、后端启动失败和模型不匹配会进入评审错误记录。
+
+OpenCode 私审的 ACPX 接入和后续 MA 委托迁移参见 [RC 的 OpenCode 私审迁移到 MA 委托入口](ma-acpx-private-review-migration.md)。
 
 ## RC Agent 并行度
 

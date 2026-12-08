@@ -32,10 +32,12 @@ test("MA release is a discoverable OpenClaw extension with named CJS lifecycle e
   assert.deepEqual(pkg.openclaw.extensions, ["./ma-entry.mjs"]);
   assert.equal(manifest.main, pkg.openclaw.extensions[0]);
   assert.equal(manifest.version, pkg.version);
+  assert.deepEqual(manifest.configSchema.properties.privateAgent.properties.transport.enum, ["direct", "acpx"]);
   assert.equal(pkg.dependencies, undefined);
   for (const file of [".runtime-corrector-default/config.yaml", "config/openclaw-tool-contracts.json", "skills/runtime-corrector/SKILL.md",
-    "lib/openclaw/entry.mjs", "lib/openclaw/ui/index.html", "lib/runtime-v2/production-stop.mjs",
+    "lib/openclaw/entry.mjs", "lib/openclaw/opencode-acpx-session.mjs", "lib/openclaw/ui/index.html", "lib/runtime-v2/production-stop.mjs",
     "scripts/rc-status.mjs", "scripts/rc-refresh.mjs", "scripts/rc-terminate.mjs", "docs/session-runtime-status.md",
+    "docs/ma-acpx-private-review-migration.md",
     "lib/openclaw/session-runtime-client.mjs", "lib/openclaw/session-runtime-status.mjs",
     "lib/openclaw/session-runtime-controls.mjs", "lib/openclaw/session-runtime-cli.mjs"]) await fs.access(path.join(root, file));
   const project = path.join(output, "standalone-status-project"); await fs.mkdir(project);
