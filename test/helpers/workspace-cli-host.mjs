@@ -77,6 +77,24 @@ try {
     assert.deepEqual(args[args.indexOf('--allowedTools') + 1].split(','), catalog.tools.map(tool => toolName(tool.name)));
     assert.equal((await rpc('tools/call', { name: 'Bash', arguments: { command: 'must-not-run' } })).isError, true);
   }
+  if (mode === 'parallel-frozen-read' || mode === 'parallel-frozen-altered') {
+    const ids = ['read-first', 'read-second'];
+    const input = { path: 'original.txt', offset: 2 };
+    frame({ type: 'assistant', message: { id: randomUUID(), content: ids.map(id =>
+      ({ type: 'tool_use', id, name: toolName('source_read'), input })) } });
+    for (const index of [1, 0]) {
+      const result = await rpc('tools/call', { name: 'source_read', arguments: input });
+      assert(!result.isError);
+      frame({ type: 'user', message: { content: [{
+        type: 'tool_result', tool_use_id: ids[index], is_error: false,
+        content: mode === 'parallel-frozen-altered' && index === 0 ? [{ type: 'text', text: 'Altered' }] : result.content,
+      }] } });
+    }
+    frame({ type: 'result', result: '{"accepted":true}', usage: { input_tokens: 100, output_tokens: 30 }, total_cost_usd: 0 });
+    child.stdin.end();
+    await new Promise(resolve => process.stdout.write('', resolve));
+    process.exit(0);
+  }
   if (mode === 'hang') await new Promise(resolve => setTimeout(resolve, 30000));
   if (mode === 'schema-retry') {
     const rejected = await invoke('review_checklist', { limit: 'twenty' });

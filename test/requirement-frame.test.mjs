@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createOpenClawRuntime } from '../lib/openclaw/runtime.mjs';
 import { loadPublicToolArgumentsValidator } from '../lib/openclaw/compat-2026.7.1-2.mjs';
-import { registerTaskTools } from '../lib/openclaw/task-tools.mjs';
+import { observeReviewTaskReceipt, registerTaskTools } from '../lib/openclaw/task-tools.mjs';
 import { toolText } from '../lib/review-task/source-tools.mjs';
 import { frameCheckFamilies, readStopFrame, readStopRepairFrame, validateChecks, validateProposal } from '../lib/runtime-v2/requirement-frame.mjs';
 import { captureTaskStart, taskChanges } from '../lib/runtime-v2/task-changes.mjs';
@@ -60,7 +60,8 @@ const deferred = () => {
 
 async function fixture(t, { repository = true, nativeHooks = false, enabled = true, proposers = 1, timeoutMs = 10000, pluginConfig = {},
   archive = true, shadowMode = false, inject = true, locale = 'en', workflowDocument = false, nativePromptBeforePersist = false,
-  blocking, projectScopeTaskId, checks = false, stopPolicy = '', files = {}, propose = ordinaryProposal, check = () => ({ checks: [] }), select = selectAll, challenge = () => ({ guidance: [], scenarios: [] }), afterSubmission = async () => {} } = {}) {
+  blocking, projectScopeTaskId, checks = false, stopPolicy = '', files = {}, propose = ordinaryProposal, check = () => ({ checks: [] }), select = selectAll, challenge = () => ({ guidance: [], scenarios: [] }), afterSubmission = async () => {},
+  authenticSourceReceipts = false } = {}) {
   const projectRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'rc-frame-test-')));
   const cfg = path.join(projectRoot, '.runtime-corrector', 'config.yaml');
   const config = () => fs.writeFile(cfg, `version: 2
@@ -124,7 +125,16 @@ reviewers:
             : params.prompt.startsWith('[CORRECTION_CHECK_PROPOSAL]') ? 'check' : 'proposal';
           const invocation = { kind, params, names: [...tools.keys()], startedAt: performance.now() };
           calls.push(invocation);
-          const call = (name, args) => tools.get(name).execute('scripted', args, params.abortSignal);
+          let sequence = 0;
+          const call = async (name, args) => {
+            const toolCallId = authenticSourceReceipts ? 'scripted-' + ++sequence : 'scripted';
+            const result = await tools.get(name).execute(toolCallId, args, params.abortSignal);
+            if (authenticSourceReceipts && name === 'source_read') observeReviewTaskReceipt({
+              toolName: name, toolCallId, isSynthetic: false, isError: result.isError === true,
+              message: { role: 'toolResult', toolCallId, content: result.content },
+            }, params);
+            return result;
+          };
           const args = kind === 'proposal' ? await (params.prompt.startsWith('[REQUIREMENT_FRAME_COUNTEREXAMPLE]') ? challenge : propose)({ params, call, ordinal: Number(path.basename(params.cwd).slice(-1)) })
             : kind === 'check' ? await check({ params, call, family: path.basename(params.cwd).slice('check-'.length) })
               : await select(JSON.parse(params.prompt.split('Candidates:\n')[1].split('\n\n')[0]), params, call);
@@ -370,6 +380,51 @@ test('the proposer can repair invalid items in the same session before selection
   const receipts = (await fs.readFile(path.join(f.dir, 'proposal-receipts.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
     .filter(receipt => receipt.proposal.endsWith('-proposal-1.json'));
   assert.deepEqual(receipts.map(receipt => [receipt.attempt, receipt.accepted]), [[1, false], [2, true]]);
+});
+
+test('blocking selection repairs a receipt failure using verified pages and accepted decisions', async t => {
+  const f = await fixture(t, { blocking: true, nativeHooks: true, authenticSourceReceipts: true,
+    propose: () => ({ guidance: [guidance('Keep the existing default'), guidance('Keep the original entry')], scenarios: [] }),
+    async select(items, params, call) {
+      if (path.basename(params.cwd) === 'selection') {
+        await call('source_read', { path: 'app.js', offset: 1 });
+        await call('submit_frame_selection', { reviews: [review(items[0])], finish: false });
+        throw Object.assign(new Error('A later receipt could not be matched'), { code: 'REVIEWER_RECEIPT_MISMATCH' });
+      }
+      assert.match(params.prompt, /Verified task-start pages already read/u);
+      assert.match(params.prompt, /export const fallback = 1/u);
+      assert.match(params.prompt, /"unresolved":\["P1-G2"\]/u);
+      return { reviews: [review(items[0], 'reject'), review(items[1])], finish: true };
+    },
+  });
+  const request = await f.firstRequest();
+  assert.match(request.text, /Keep the existing default/u);
+  assert.match(request.text, /Keep the original entry/u);
+  assert.equal(request.frame.status, 'ready');
+  assert.deepEqual(request.frame.selectionFailures, [{ attempt: 1, code: 'REVIEWER_RECEIPT_MISMATCH' }]);
+  const reads = JSON.parse(await fs.readFile(path.join(f.dir, 'selection-source-receipts.json'), 'utf8'));
+  assert.deepEqual(reads.map(({ args }) => args), [{ path: 'app.js', offset: 1 }]);
+  await f.runtime.waitForBackgroundReviews();
+  assert.equal((await f.deliveries())[0].channel, 'run_start');
+});
+
+test('blocking selection delivers only accepted findings when recovery still has gaps', async t => {
+  const f = await fixture(t, { blocking: true, nativeHooks: true,
+    propose: () => ({ guidance: [guidance('Verified default'), guidance('Still missing evidence')], scenarios: [] }),
+    async select(items, params, call) {
+      if (path.basename(params.cwd) === 'selection')
+        await call('submit_frame_selection', { reviews: [review(items[0])], finish: false });
+      throw Object.assign(new Error('A receipt could not be matched'), { code: 'REVIEWER_RECEIPT_MISMATCH' });
+    },
+  });
+  const request = await f.firstRequest();
+  assert.equal(request.frame.status, 'partial');
+  assert.equal(request.frame.reason, 'SELECTION_INCOMPLETE');
+  assert.deepEqual(request.frame.selectionCoverage.dispositions.map(item => item.decision), ['select', 'pending']);
+  assert.match(request.text, /Verified default/u);
+  assert.doesNotMatch(request.text, /Still missing evidence/u);
+  await f.runtime.waitForBackgroundReviews();
+  assert.equal((await f.deliveries())[0].channel, 'run_start');
 });
 
 test('4. no Git HEAD records NO_GIT_HEAD without model calls', async t => {

@@ -83,6 +83,29 @@ test('MA private Stop rejects a substituted Claude Code reviewer model', async t
   await assert.rejects(fs.access(sessionFile), { code: 'ENOENT' });
 });
 
+test('Claude Code binds reversed frozen-read receipts by their IDs and rejects altered output', async t => {
+  const f = await fixture(t);
+  const agent = createClaudeReviewerAgent({ resolveLaunchPlan: async () => ({ executable: process.execPath, argsPrefix: [executable] }) });
+  const observed = [], executed = [];
+  const fetch = mode => agent.run({ cwd: f.root, sessionId: mode, sessionFile: path.join(f.root, mode + '.jsonl'),
+    runId: mode, prompt: '{}', extraSystemPrompt: 'Review the frozen source.', timeoutMs: 8000 },
+  { tools: [{ name: 'source_read', description: 'Read frozen input', allowIdenticalCalls: true, parameters: {
+    type: 'object', required: ['path', 'offset'], properties: { path: { type: 'string' }, offset: { type: 'integer' } },
+  }, execute(id, args) {
+    assert.deepEqual(args, { path: 'original.txt', offset: 2 });
+    executed.push(id);
+    return { content: [{ type: 'text', text: 'Verified source lines' }] };
+  } }], reviewer: {}, env: { ...f.input.env, RC_TEST_CLI_MODE: mode },
+  beforeReceiptAppend: event => observed.push(event.hostToolCallId) });
+  const result = await fetch('parallel-frozen-read');
+  assert.doesNotThrow(() => assertReviewerRunCompleted(result));
+  assert.deepEqual(executed.sort(), ['read-first', 'read-second']);
+  assert.deepEqual(observed, ['read-second', 'read-first']);
+  observed.length = 0;
+  await assert.rejects(fetch('parallel-frozen-altered'), { code: 'REVIEWER_RECEIPT_MISMATCH' });
+  assert.deepEqual(observed, ['read-second']);
+});
+
 test('MA private Stop distinguishes provider context exhaustion from a generic Claude Code error', async t => {
   const f = await fixture(t);
   const agent = createClaudeReviewerAgent({ resolveLaunchPlan: async () => ({ executable: process.execPath, argsPrefix: [executable] }) });

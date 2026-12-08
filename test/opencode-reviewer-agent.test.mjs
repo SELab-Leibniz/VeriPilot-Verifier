@@ -40,18 +40,42 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     send({ id, error: { code: -32603, message: 'Maximum context length exceeded' } });
     continue;
   }
-  async function useTool(toolCallId, name, rawInput, altered = false) {
+  function startTool(toolCallId, name, rawInput) {
     update({ sessionUpdate: 'tool_call', toolCallId, name: 'rc_private_' + name, status: 'pending', rawInput: {} });
     update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress', rawInput });
-    const result = await fetch(bridge.RC_STOP_BRIDGE_URL, { method: 'POST', headers: {
+  }
+  function requestTool(name, rawInput) {
+    return fetch(bridge.RC_STOP_BRIDGE_URL, { method: 'POST', headers: {
       authorization: 'Bearer ' + bridge.RC_STOP_BRIDGE_TOKEN, 'content-type': 'application/json' },
       body: JSON.stringify({ method: 'call', name, arguments: rawInput }) }).then(response => response.json());
-    update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: {
+  }
+  function finishTool(toolCallId, result, altered = false) {
+    update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.isError ? 'failed' : 'completed', content: [{ type: 'content', content: {
       type: 'text', text: altered ? 'different result' : result.content[0].text } }] });
+  }
+  async function useTool(toolCallId, name, rawInput, altered = false) {
+    startTool(toolCallId, name, rawInput);
+    const result = await requestTool(name, rawInput);
+    finishTool(toolCallId, result, altered);
     return result.content[0].text;
   }
   if (scenario === 'read' || scenario === 'altered') {
     assert.equal(await useTool('call-1', 'read', { path: 'original.txt' }, scenario === 'altered'), 'Original requirement excerpt');
+  }
+  if (['parallel', 'parallel-altered', 'receipt-reuse', 'ambiguous-write'].includes(scenario)) {
+    const write = scenario === 'ambiguous-write';
+    const name = write ? 'submit_proposal' : 'read';
+    const input = write ? { statement: 'Keep the original default.' } : { path: 'original.txt' };
+    startTool('call-1', name, input);
+    startTool('call-2', name, input);
+    const pendingWrite = write ? requestTool(name, input) : null;
+    const second = await requestTool(name, input);
+    const blockedWrite = pendingWrite && await pendingWrite;
+    assert.equal(Boolean(second.isError), write);
+    finishTool('call-2', second);
+    const first = blockedWrite || (scenario === 'receipt-reuse' ? second : await requestTool(name, input));
+    assert.equal(Boolean(first.isError), write);
+    finishTool('call-1', first, scenario === 'parallel-altered');
   }
   if (scenario === 'proposal') {
     const first = JSON.parse(await useTool('proposal-1', 'submit_proposal', { statement: 'Keep the original default.' }));
@@ -80,25 +104,27 @@ async function fixture(t) {
     apiKey: '${RC_TEST_REVIEW_KEY}', models: [{ id: 'fixture-model', contextWindow: 16384 }] } } } };
   const env = { ...process.env, RC_TEST_REVIEW_KEY: 'fixture-credential' };
   const { agentOptions } = agent.selectModel(reviewer, undefined, env, { config });
-  const observed = [];
+  const observed = [], executed = [];
   const run = (prompt, extra) => agent.run({ sessionFile, sessionId: 'rc-fixture', runId: prompt, prompt,
     timeoutMs: 8000, extraSystemPrompt: 'Review the original requirement.', ...extra }, {
     env, reviewer, agentOptions, beforeReceiptAppend: receipt => observed.push(receipt),
-    tools: [{ name: 'read', description: 'Read the original source', parameters: {
+    tools: [{ name: 'read', description: 'Read the original source', allowIdenticalCalls: true, parameters: {
       type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }, execute(id, args) {
-      assert.equal(id, 'call-1');
+      assert(['call-1', 'call-2'].includes(id));
       assert.equal(args.path, 'original.txt');
+      executed.push({ id, tool: 'read' });
       return { content: [{ type: 'text', text: 'Original requirement excerpt' }] };
     } }, { name: 'submit_proposal', description: 'Submit or repair a proposal', parameters: {
       type: 'object', properties: { statement: { type: 'string' }, reference: { type: 'string' } }, required: ['statement'],
     }, execute(id, args) {
       assert.equal(args.statement, 'Keep the original default.');
+      executed.push({ id, tool: 'submit_proposal' });
       if (id === 'proposal-2') assert.equal(args.reference, 'original.txt:1');
       return { content: [{ type: 'text', text: JSON.stringify(args.reference
         ? { accepted: true } : { accepted: false, repair: 'Attach an original source range.' }) }] };
     } }],
   });
-  return { run, agent, config, env, observed, sessionFile };
+  return { run, agent, config, env, observed, executed, sessionFile };
 }
 
 test('OpenCode uses the MA provider and resumes the same backend session with genuine RC tool receipts', async t => {
@@ -123,6 +149,31 @@ test('OpenCode rejects altered tool receipts and substitutions of the selected m
   assert.deepEqual(observed, []);
   await assert.rejects(run('mismatch'), { code: 'REVIEWER_MODEL_MISMATCH' });
   assert.throws(() => agent.selectModel({ model: 'studio/other' }, undefined, env, { config }), { code: 'REVIEWER_MODEL_UNAVAILABLE' });
+});
+
+test('OpenCode preserves two identical reads with reversed receipt order', async t => {
+  const { run, observed, executed } = await fixture(t);
+  const result = await run('parallel');
+  assert.doesNotThrow(() => assertReviewerRunCompleted(result));
+  assert.deepEqual(executed.map(({ id }) => id).sort(), ['call-1', 'call-2']);
+  assert.deepEqual(observed.map(row => row.hostToolCallId), ['call-2', 'call-1']);
+});
+
+test('altered and reused receipts are rejected and ambiguous writes never execute', async t => {
+  const { run, observed, executed } = await fixture(t);
+  await assert.rejects(run('parallel-altered'), { code: 'REVIEWER_RECEIPT_MISMATCH' });
+  assert.deepEqual(observed.map(row => row.hostToolCallId), ['call-2']);
+  observed.length = 0;
+  executed.length = 0;
+  await assert.rejects(run('receipt-reuse'), { code: 'REVIEWER_RECEIPT_MISMATCH' });
+  assert.deepEqual(observed.map(row => row.hostToolCallId), ['call-2']);
+  assert.deepEqual(executed.map(row => row.id), ['call-1']);
+  observed.length = 0;
+  executed.length = 0;
+  const result = await run('ambiguous-write');
+  assert.doesNotThrow(() => assertReviewerRunCompleted(result));
+  assert.deepEqual(executed, []);
+  assert.deepEqual(observed, []);
 });
 
 test('OpenCode delivers a proposal rejection and its accepted repair in one private session', async t => {
