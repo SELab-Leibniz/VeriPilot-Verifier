@@ -77,6 +77,35 @@ test('an embedded callback never counts different lookups with an ambiguous iden
   assert.equal(progress.stalled, true);
 });
 
+test('unbound history counts only authentic receipts from the current checklist progress', async () => {
+  let saved = 0, settleOldLookup;
+  const progress = observeNavigationProgress({ repeatLimit: 2, unboundNavigation: {
+    progress: () => saved, matches: () => true, continuation: 'Continue the checklist.',
+  } });
+  const [tool] = progress.wrap([{ name: 'source_read', async execute(_id, { page }) {
+    if (page === 'old') await new Promise(resolve => { settleOldLookup = resolve; });
+    return { content: [{ type: 'text', text: page }] };
+  } }]);
+  async function send(page, overrides = {}) {
+    const result = await tool.execute(page, { page });
+    progress.observe({ toolName: tool.name, toolCallId: page, isError: false, isSynthetic: false,
+      message: { role: 'toolResult', toolCallId: page, content: result.content }, ...overrides });
+  }
+  const old = send('old');
+  progress.continue();
+  settleOldLookup();
+  await old;
+  await send('synthetic', { isSynthetic: true });
+  await send('first-new');
+  assert.equal(progress.stalled, false);
+  saved++;
+  await send('next-batch-one');
+  assert.equal(progress.stalled, false);
+  await send('next-batch-two');
+  assert.equal(progress.stalled, true);
+  assert.equal(progress.continuation, 'Continue the checklist.');
+});
+
 test('a stalled requirement reviewer gets one continuation in the original private session', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rc-navigation-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
