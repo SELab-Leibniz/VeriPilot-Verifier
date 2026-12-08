@@ -12,8 +12,8 @@ import { loadPublicToolArgumentsValidator } from '../lib/openclaw/compat-2026.7.
 import { observeReviewTaskReceipt, registerTaskTools } from '../lib/openclaw/task-tools.mjs';
 import { toolText } from '../lib/review-task/source-tools.mjs';
 import { frameCheckFamilies, readStopFrame, readStopRepairFrame, validateChecks, validateProposal } from '../lib/runtime-v2/requirement-frame.mjs';
-import { captureTaskStart, taskChanges } from '../lib/runtime-v2/task-changes.mjs';
-import { ensureTask, findTask } from '../lib/runtime-v2/task-store.mjs';
+import { captureTaskStart, taskChanges, taskStartManifestPath } from '../lib/runtime-v2/task-changes.mjs';
+import { ensureTask, findTask, withTaskState } from '../lib/runtime-v2/task-store.mjs';
 import { atomicWriteJson, sha256 } from '../lib/runtime-v2/utils.mjs';
 import { loadConfig } from '../lib/runtime-corrector.mjs';
 import { correctionFixtureRuntime } from './support/openclaw-project-scope.mjs';
@@ -110,6 +110,7 @@ reviewers:
   const dir = path.join(projectRoot, '.runtime-correction', 'requirement-frame', digest(sessionId).slice(0, 24));
   const transcript = path.join(projectRoot, 'native.jsonl');
   const messages = [{ type: 'session', id: sessionId }], calls = [], warnings = [], progress = [], business = [];
+  const saveTranscript = () => fs.writeFile(transcript, messages.map(JSON.stringify).join('\n') + '\n');
   const validator = process.env.RC_OPENCLAW_HOST_ROOT ? await loadPublicToolArgumentsValidator() : null;
   let toolFactory, turn = 0;
   const api = {
@@ -163,11 +164,16 @@ reviewers:
   return { projectRoot, sessionId, dir, calls, warnings, progress, business, config, ctx, runtime,
     get pool() { return sharedState.reviewerAgentPool; },
     get state() { return sharedState.states.get(`main:${sessionId}`); },
+    async recordInput(text, provenance) {
+      const id = `u${++turn}`;
+      messages.push({ type: 'message', id, parentId: turn === 1 ? null : `u${turn - 1}`,
+        message: { role: 'user', content: text, ...(provenance ? { provenance } : {}) } });
+      await saveTranscript();
+    },
     async prompt(text = userText, overrides = {}, provenance) {
       const id = `u${++turn}`;
       const message = { type: 'message', id, parentId: turn === 1 ? null : `u${turn - 1}`,
         message: { role: 'user', content: text, idempotencyKey: `${overrides.runId ?? id}:user`, ...(provenance ? { provenance } : {}) } };
-      const saveTranscript = () => fs.writeFile(transcript, messages.map(JSON.stringify).join('\n') + '\n');
       const prompt = () => runtime.prompt({ prompt: text }, { ...ctx, runId: id, ...overrides });
       if (nativeHooks && nativePromptBeforePersist) {
         await saveTranscript();
@@ -214,6 +220,86 @@ reviewers:
     },
   };
 }
+
+async function blockingReuseFixture(t, options) {
+  const taskId = 'admitted-implementation';
+  const f = await fixture(t, { blocking: true, nativeHooks: true, nativePromptBeforePersist: true, projectScopeTaskId: taskId, ...options });
+  const project = { projectRoot: f.projectRoot, taskId };
+  await ensureTask({ ...project, sessionId: f.sessionId, explicitTaskId: taskId });
+  assert.equal(await captureTaskStart(project), true);
+  await f.recordInput('Confirmed requirement: preserve the default input.');
+  return { f, project };
+}
+
+test('an exact blocking redispatch reuses one prepared brief and gives each MA run its own prompt delivery', async t => {
+  const confirmedChange = 'Confirmed requirement: preserve the exported fallback entry.';
+  const generated = [];
+  const { f, project } = await blockingReuseFixture(t, { propose({ params }) {
+    const statement = params.prompt.includes(confirmedChange) ? 'Check the exported fallback entry' : 'Use the existing default';
+    if (!params.prompt.startsWith('[REQUIREMENT_FRAME_COUNTEREXAMPLE]')) generated.push(statement);
+    return { guidance: [guidance(statement)], scenarios: [] };
+  } });
+  const request = 'Implement the confirmed task.\r\nKeep unchanged behavior.';
+  const first = await f.firstRequest(request, { runId: 'coding-1' });
+  assert.ok(first.frame.blockingReuse);
+  await f.recordInput('Advance the internal workflow phase.', { kind: 'internal_system' });
+  const repeat = await f.firstRequest(request, { runId: 'coding-2' });
+  assert.equal(repeat.frame.runId, first.runId);
+  assert.equal(repeat.text, first.text);
+  assert.match(repeat.text, /Use the existing default/u);
+  assert.deepEqual(generated, ['Use the existing default']);
+
+  await f.recordInput(confirmedChange);
+  await withTaskState(project, state => {
+    state.groundTruth.version++;
+    state.groundTruth.digest = sha256(confirmedChange);
+  });
+  const revised = await f.firstRequest(request, { runId: 'coding-3' });
+  assert.equal(revised.frame.runId, revised.runId);
+  assert.notEqual(revised.frame.blockingReuse.key, first.frame.blockingReuse.key);
+  assert.match(revised.text, /Check the exported fallback entry/u);
+  assert.equal(revised.text.endsWith(request), true);
+  assert.deepEqual(generated, ['Use the existing default', 'Check the exported fallback entry']);
+
+  const delivered = await f.deliveries();
+  assert.deepEqual(delivered.map(({ runId }) => runId), ['coding-1', 'coding-2', 'coding-3']);
+  assert.equal(delivered[0].text, delivered[1].text);
+  for (const [index, delivery] of delivered.entries()) {
+    assert.equal([delivery.text, request].join('\n\n'), f.business[index].text);
+  }
+});
+
+test('blocking preparation regenerates for changed bytes, unusable frames and an unverified task start', async t => {
+  const { f, project } = await blockingReuseFixture(t);
+  const file = path.join(f.dir, 'frame.json');
+  const request = 'Implement the confirmed task.\r\nKeep unchanged behavior.';
+  const first = await f.firstRequest(request, { runId: 'first' });
+  const differentBytes = request.replace('\r\n', '\n');
+  const different = await f.firstRequest(differentBytes, { runId: 'different-bytes' });
+  assert.equal(different.frame.runId, different.runId);
+  assert.notEqual(different.frame.blockingReuse.key, first.frame.blockingReuse.key);
+
+  await fs.writeFile(file, '{broken json');
+  const repaired = await f.firstRequest(differentBytes, { runId: 'after-corruption' });
+  assert.equal(repaired.frame.runId, repaired.runId);
+  assert.equal(repaired.text, different.text);
+
+  const { blockingReuse, ...unpublished } = repaired.frame;
+  unpublished.selectionCoverage.publishable = false;
+  await atomicWriteJson(file, { ...unpublished, blockingReuse: { ...blockingReuse, frameDigest: sha256(unpublished) } });
+  const republished = await f.firstRequest(differentBytes, { runId: 'after-unpublishable' });
+  assert.equal(republished.frame.runId, republished.runId);
+  assert.equal(republished.text, different.text);
+
+  await fs.unlink(taskStartManifestPath(project.projectRoot, project.taskId));
+  const unverifiedStart = await f.firstRequest(differentBytes, { runId: 'without-start-manifest' });
+  assert.equal(unverifiedStart.frame.runId, unverifiedStart.runId);
+  assert.equal(unverifiedStart.frame.blockingReuse, undefined);
+  assert.equal(unverifiedStart.text, different.text);
+  assert.equal(f.calls.filter(call => call.kind === 'selection').length, 5);
+  assert.deepEqual((await f.deliveries()).map(({ runId }) => runId),
+    ['first', 'different-bytes', 'after-corruption', 'after-unpublishable', 'without-start-manifest']);
+});
 
 test('1. explicitly converges all candidates before sorting and renumbering', async t => {
   const f = await fixture(t, { proposers: 3, propose: ({ ordinal }) => ({
